@@ -25,6 +25,7 @@ import { clone } from "remeda"
 import { ToolRegistry } from "../tool/registry"
 import { MCP } from "../mcp"
 import { LSP } from "../lsp"
+import { Question } from "../question"
 import { ReadTool } from "../tool/read"
 import { ListTool } from "../tool/ls"
 import { FileTime } from "../file/time"
@@ -402,6 +403,14 @@ export namespace SessionPrompt {
               ruleset: PermissionNext.merge(taskAgent.permission, session.permission ?? []),
             })
           },
+          async question(req) {
+            const { promise } = await Question.ask({
+              sessionID,
+              questions: req.questions,
+              tool: { messageID: assistantMessage.id, callID: part.callID },
+            })
+            return promise
+          },
         }
         const result = await taskTool.execute(taskArgs, taskCtx).catch((error) => {
           executionError = error
@@ -688,6 +697,13 @@ export namespace SessionPrompt {
           tool: { messageID: input.processor.message.id, callID: options.toolCallId },
           ruleset: PermissionNext.merge(input.agent.permission, input.session.permission ?? []),
         })
+      },
+      async question(req) {
+        const { promise } = await input.processor.queueQuestion({
+          questions: req.questions,
+          tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+        })
+        return promise
       },
     })
 
@@ -1030,6 +1046,9 @@ export namespace SessionPrompt {
                       messages: [],
                       metadata: async () => {},
                       ask: async () => {},
+                      question: async () => {
+                        throw new Error("question not supported in this context")
+                      },
                     }
                     const result = await t.execute(args, readCtx)
                     pieces.push({
@@ -1092,6 +1111,9 @@ export namespace SessionPrompt {
                   messages: [],
                   metadata: async () => {},
                   ask: async () => {},
+                  question: async () => {
+                    throw new Error("question not supported in this context")
+                  },
                 }
                 const result = await ListTool.init().then((t) => t.execute(args, listCtx))
                 return [
