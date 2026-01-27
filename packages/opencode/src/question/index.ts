@@ -25,9 +25,40 @@ export namespace Question {
   export async function ask(input: {
     sessionID: SessionID
     questions: Info[]
-    tool?: { messageID: MessageID; callID: string }
-  }): Promise<Answer[]> {
-    return runPromise((service) => service.ask(input))
+    tool?: { messageID: string; callID: string }
+    defer?: boolean
+  }): Promise<{ id: string; promise: Promise<Answer[]> }> {
+    const s = await state()
+    const id = Identifier.ascending("question")
+
+    log.info("asking", { id, questions: input.questions.length, defer: input.defer })
+
+    const promise = new Promise<Answer[]>((resolve, reject) => {
+      const info: Request = {
+        id,
+        sessionID: input.sessionID,
+        questions: input.questions,
+        tool: input.tool,
+      }
+      s.pending[id] = {
+        info,
+        resolve,
+        reject,
+      }
+      if (!input.defer) {
+        Bus.publish(Event.Asked, info)
+      }
+    })
+    return { id, promise }
+  }
+
+  export async function publish(requestID: string): Promise<void> {
+    const s = await state()
+    const existing = s.pending[requestID]
+    if (existing) {
+      log.info("publishing deferred question", { requestID })
+      Bus.publish(Event.Asked, existing.info)
+    }
   }
 
   export async function reply(input: { requestID: QuestionID; answers: Answer[] }): Promise<void> {
@@ -42,3 +73,4 @@ export namespace Question {
     return runPromise((service) => service.list())
   }
 }
+

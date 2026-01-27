@@ -41,10 +41,12 @@ import { Installation } from "@/installation"
 import { MessageV2 } from "@/session/message-v2"
 import { Config } from "@/config/config"
 import { Todo } from "@/session/todo"
+import { Question } from "@/question"
 import { z } from "zod"
 import { LoadAPIKeyError } from "ai"
 import type { AssistantMessage, Event, OpencodeClient, SessionMessageResponse, ToolPart } from "@opencode-ai/sdk/v2"
 import { applyPatch } from "diff"
+import { toErrorCode } from "./errors"
 
 type ModeOption = { id: string; name: string; description?: string }
 type ModelOption = { modelId: string; name: string }
@@ -141,6 +143,7 @@ export namespace ACP {
     private bashSnapshots = new Map<string, string>()
     private toolStarts = new Set<string>()
     private permissionQueues = new Map<string, Promise<void>>()
+    private questionQueues = new Map<string, Promise<void>>()
     private permissionOptions: PermissionOption[] = [
       { optionId: "once", kind: "allow_once", name: "Allow once" },
       { optionId: "always", kind: "allow_always", name: "Always allow" },
@@ -182,6 +185,7 @@ export namespace ACP {
     }
 
     private async handleEvent(event: Event) {
+
       switch (event.type) {
         case "permission.asked": {
           const permission = event.properties
@@ -264,6 +268,202 @@ export namespace ACP {
           return
         }
 
+        case "question.asked": {
+          const question = event.properties
+          const session = this.sessionManager.tryGet(question.sessionID)
+          if (!session) return
+
+          const prev = this.questionQueues.get(question.sessionID) ?? Promise.resolve()
+          const next = prev
+            .then(async () => {
+              const directory = session.cwd
+
+              // Build flattened options for all questions: q{questionIndex}_opt{optionIndex}
+              const options: PermissionOption[] = []
+              for (let qIdx = 0; qIdx < question.questions.length; qIdx++) {
+                const q = question.questions[qIdx]
+                for (let optIdx = 0; optIdx < q.options.length; optIdx++) {
+                  options.push({
+                    optionId: `q${qIdx}_opt${optIdx}`,
+                    kind: "allow_once" as const,
+                    name: q.options[optIdx].label,
+                  })
+                }
+              }
+
+              // Build title from first question (or combine headers)
+              const firstQ = question.questions[0]
+              const title = firstQ.header ?? firstQ.question
+
+              // Build rawInput with questions array (matching cc.json format)
+              const rawInput = {
+                questions: question.questions.map((q) => ({
+                  question: q.question,
+                  header: q.header,
+                  options: q.options,
+                  multiSelect: q.multiple ?? false,
+                })),
+              }
+
+              // Build _meta with full questions array (matching cc.json format)
+              const metaQuestions = question.questions.map((q) => ({
+                question: q.question,
+                header: q.header,
+                options: q.options,
+                multiSelect: q.multiple ?? false,
+              }))
+
+              const res = await this.connection
+                .requestPermission({
+                  sessionId: question.sessionID,
+                  toolCall: {
+                    toolCallId: question.tool?.callID ?? question.id,
+                    title,
+                    rawInput,
+                  },
+                  options,
+                  _meta: {
+                    askUserQuestion: {
+                      questions: metaQuestions,
+                    },
+                  },
+                })
+                .catch(async (error) => {
+                  log.error("failed to request permission for question from ACP", {
+                    error,
+                    questionID: question.id,
+                    sessionID: question.sessionID,
+                  })
+                  await this.sdk.question.reject({
+                    requestID: question.id,
+                    directory,
+                  })
+                  return undefined
+                })
+
+              if (!res) {
+                await this.sdk.question.reject({
+                  requestID: question.id,
+                  directory,
+                })
+                return
+              }
+
+              if (res.outcome.outcome == "cancelled") {
+                await this.sdk.question.reject({
+                  requestID: question.id,
+                  directory,
+                })
+
+                // 发送 tool_call_update 消息给客户端
+                await this.connection.sessionUpdate({
+                  sessionId: question.sessionID,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: question.tool?.callID ?? question.id,
+                    status: "failed",
+                    content: [
+                      {
+                        type: "content",
+                        content: {
+                          type: "text",
+                          text: "```\nTool permission request failed: Error: Question cancelled\n```",
+                        },
+                      },
+                    ],
+                    _meta: {
+                      opencode: {
+                        toolName: "AskUserQuestion",
+                      },
+                    },
+                  },
+                })
+                return
+              }
+              
+              if (res.outcome.outcome !== "selected") {
+                await this.sdk.question.reject({
+                  requestID: question.id,
+                  directory,
+                })
+
+                return
+              }
+
+              // Parse response to build answers array
+              const answers: string[][] = []
+
+              // Check for _meta.answers format: { "question text": ["answer1", "answer2"] }
+              const metaAnswers = (res._meta as Record<string, unknown> | undefined)?.answers as
+                | Record<string, string[]>
+                | undefined
+              if (metaAnswers && typeof metaAnswers === "object") {
+                for (const questionItem of question.questions) {
+                  const key = questionItem.header
+                    ? `${questionItem.header}: ${questionItem.question}`
+                    : questionItem.question
+                  const answer = metaAnswers[key] ?? metaAnswers[questionItem.question] ?? []
+                  answers.push(Array.isArray(answer) ? answer : [answer])
+                }
+              } else {
+                // Parse optionId(s) in format: q{qIdx}_opt{optIdx} or q{qIdx}_other
+                // The response may contain multiple selected options
+                const optionId = res.outcome.optionId
+
+                // Initialize answers array with empty arrays for each question
+                for (let i = 0; i < question.questions.length; i++) {
+                  answers.push([])
+                }
+
+                // Parse the optionId - could be single or multiple (comma-separated)
+                const selectedIds = optionId.split(",").map((s) => s.trim())
+                for (const selId of selectedIds) {
+                  const match = selId.match(/^q(\d+)_(opt(\d+)|other(?::(.*))?)?$/)
+                  if (match) {
+                    const qIdx = parseInt(match[1], 10)
+                    if (qIdx < question.questions.length) {
+                      if (match[2]?.startsWith("opt")) {
+                        const optIdx = parseInt(match[3], 10)
+                        const q = question.questions[qIdx]
+                        if (optIdx < q.options.length) {
+                          answers[qIdx].push(q.options[optIdx].label)
+                        }
+                      } else if (match[2]?.startsWith("other")) {
+                        // Custom "Other" answer: q{idx}_other:customText
+                        const customText = match[4] ?? ""
+                        answers[qIdx].push(customText)
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Send all answers at once
+              await this.sdk.question
+                .reply(
+                  {
+                    requestID: question.id,
+                    answers,
+                    directory,
+                  },
+                  { throwOnError: true },
+                )
+                .catch((error) => {
+                  log.error("failed to reply to question", { error, questionID: question.id })
+                })
+            })
+            .catch((error) => {
+              log.error("failed to handle question", { error, questionID: question.id })
+            })
+            .finally(() => {
+              if (this.questionQueues.get(question.sessionID) === next) {
+                this.questionQueues.delete(question.sessionID)
+              }
+            })
+          this.questionQueues.set(question.sessionID, next)
+          return
+        }
+
         case "message.part.updated": {
           log.info("message part updated", { event: event.properties })
           const props = event.properties
@@ -281,6 +481,10 @@ export namespace ACP {
                 return
 
               case "running":
+                // question tool 不需要用户确认
+                if (part.tool === "question") {
+                  return
+                }
                 const output = this.bashOutput(part)
                 const content: ToolCallContent[] = []
                 if (output) {
@@ -512,6 +716,17 @@ export namespace ACP {
                 log.error("failed to send reasoning delta to ACP", { error })
               })
           }
+          return
+        }
+
+        case "session.error": {
+          // Errors are handled synchronously in prompt() by checking message.error field
+          // This avoids the timing issue where the event arrives after prompt() returns
+          const props = event.properties
+          log.error("session error event", {
+            sessionID: props.sessionID,
+            error: props.error,
+          })
           return
         }
       }
@@ -1400,8 +1615,35 @@ export namespace ACP {
         cachedWriteTokens: msg.tokens.cache?.write || undefined,
       })
 
+      // Check if the returned message has an error and throw if so
+      const checkMessageError = (info: { error?: { name?: string; data?: unknown } }) => {
+        if (!info.error) return
+        const name = info.error.name ?? "UnknownError"
+        const data = info.error.data as { message?: string } | string | undefined
+        const message = typeof data === "string" ? data : data?.message ?? "An error occurred"
+        const code = toErrorCode(name)
+        log.error("prompt error", { sessionID, name, message, code })
+        throw new RequestError(code, message)
+      }
+
+      // Check SDK-level error when data is missing
+      const checkSdkError = (error: unknown) => {
+        if (!error) return
+        const err = error as { name?: string; message?: string; data?: { message?: string } }
+        const name = err.name ?? "UnknownError"
+        const message = err.message ?? err.data?.message ?? "Request failed"
+        const code = toErrorCode(name)
+        log.error("sdk error", { sessionID, name, message, code, error })
+        throw new RequestError(code, message)
+      }
+
+      const done = {
+        stopReason: "end_turn" as const,
+        _meta: {},
+      }
+
       if (!cmd) {
-        const response = await this.sdk.session.prompt({
+        const result = await this.sdk.session.prompt({
           sessionID,
           model: {
             providerID: model.providerID,
@@ -1412,8 +1654,10 @@ export namespace ACP {
           agent,
           directory,
         })
-        const msg = response.data?.info
+        if (result.data?.info) checkMessageError(result.data.info)
+        else if (result.error) checkSdkError(result.error)
 
+        const msg = result.data?.info
         await sendUsageUpdate(this.connection, this.sdk, sessionID, directory)
 
         return {
@@ -1427,7 +1671,7 @@ export namespace ACP {
         .list({ directory }, { throwOnError: true })
         .then((x) => x.data!.find((c) => c.name === cmd.name))
       if (command) {
-        const response = await this.sdk.session.command({
+        const result = await this.sdk.session.command({
           sessionID,
           command: command.name,
           arguments: cmd.args,
@@ -1435,8 +1679,10 @@ export namespace ACP {
           agent,
           directory,
         })
-        const msg = response.data?.info
+        if (result.data?.info) checkMessageError(result.data.info)
+        else if (result.error) checkSdkError(result.error)
 
+        const msg = result.data?.info
         await sendUsageUpdate(this.connection, this.sdk, sessionID, directory)
 
         return {
