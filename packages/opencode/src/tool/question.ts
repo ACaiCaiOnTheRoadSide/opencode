@@ -6,13 +6,13 @@ import DESCRIPTION from "./question.txt"
 export const QuestionTool = Tool.define("question", {
   description: DESCRIPTION,
   parameters: z.object({
-    questions: z.array(Question.Info.omit({ custom: true })).describe("Questions to ask"),
+    // questions: z.array(Question.Info.omit({ custom: true })).describe("Questions to ask"),
+    questions: z.array(Question.Info).describe("Questions to ask"),
   }),
   async execute(params, ctx) {
-    const answers = await Question.ask({
-      sessionID: ctx.sessionID,
+    // Use ctx.question to ensure text is finished before publishing question.asked event
+    const answers = await ctx.question({
       questions: params.questions,
-      tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
     })
 
     function format(answer: Question.Answer | undefined) {

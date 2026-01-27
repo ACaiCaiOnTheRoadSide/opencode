@@ -34,6 +34,8 @@ export namespace SessionProcessor {
     let blocked = false
     let attempt = 0
     let needsCompaction = false
+    let currentText: MessageV2.TextPart | undefined
+    const pendingQuestions: Array<{ id: string; promise: Promise<Question.Answer[]> }> = []
 
     const result = {
       get message() {
@@ -42,17 +44,49 @@ export namespace SessionProcessor {
       partFromToolCall(toolCallID: string) {
         return toolcalls[toolCallID]
       },
+      async finishCurrentText() {
+        if (currentText) {
+          currentText.text = currentText.text.trimEnd()
+          currentText.time = {
+            start: currentText.time?.start ?? Date.now(),
+            end: Date.now(),
+          }
+          await Session.updatePart(currentText)
+          currentText = undefined
+        }
+      },
+      async queueQuestion(req: {
+        questions: Question.Info[]
+        tool?: { messageID: string; callID: string }
+      }): Promise<{ id: string; promise: Promise<Question.Answer[]> }> {
+        await result.finishCurrentText()
+        const { id, promise } = await Question.ask({
+          sessionID: input.sessionID,
+          questions: req.questions,
+          tool: req.tool,
+          defer: true,
+        })
+        pendingQuestions.push({ id, promise })
+        return { id, promise }
+      },
+      async publishPendingQuestions() {
+        for (const q of pendingQuestions) {
+          await Question.publish(q.id)
+        }
+        pendingQuestions.length = 0
+      },
       async process(streamInput: LLM.StreamInput) {
         log.info("process")
         needsCompaction = false
         const shouldBreak = (await Config.get()).experimental?.continue_loop_on_deny !== true
         while (true) {
           try {
-            let currentText: MessageV2.TextPart | undefined
+            currentText = undefined
             let reasoningMap: Record<string, MessageV2.ReasoningPart> = {}
             const stream = await LLM.stream(streamInput)
 
             for await (const value of stream.fullStream) {
+              
               input.abort.throwIfAborted()
               switch (value.type) {
                 case "start":
@@ -109,6 +143,9 @@ export namespace SessionProcessor {
                   break
 
                 case "tool-input-start":
+                  // Finalize any in-progress text before tool execution starts
+                  // This ensures question.asked events don't interleave with text-delta events
+                  await result.finishCurrentText()
                   const part = await Session.updatePart({
                     id: toolcalls[value.id]?.id ?? Identifier.ascending("part"),
                     messageID: input.assistantMessage.id,
@@ -147,6 +184,9 @@ export namespace SessionProcessor {
                       metadata: value.providerMetadata,
                     })
                     toolcalls[value.toolCallId] = part as MessageV2.ToolPart
+
+                    // Publish any pending questions now that tool-call update is sent
+                    await result.publishPendingQuestions()
 
                     const parts = await MessageV2.parts(input.assistantMessage.id)
                     const lastThree = parts.slice(-DOOM_LOOP_THRESHOLD)
@@ -200,7 +240,6 @@ export namespace SessionProcessor {
                   }
                   break
                 }
-
                 case "tool-error": {
                   const match = toolcalls[value.toolCallId]
                   if (match && match.state.status === "running") {
@@ -218,8 +257,8 @@ export namespace SessionProcessor {
                     })
 
                     if (
-                      value.error instanceof PermissionNext.RejectedError ||
-                      value.error instanceof Question.RejectedError
+                      value.error instanceof PermissionNext.RejectedError
+                      // || value.error instanceof Question.RejectedError
                     ) {
                       blocked = shouldBreak
                     }

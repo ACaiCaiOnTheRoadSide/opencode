@@ -98,13 +98,14 @@ export namespace Question {
     sessionID: string
     questions: Info[]
     tool?: { messageID: string; callID: string }
-  }): Promise<Answer[]> {
+    defer?: boolean
+  }): Promise<{ id: string; promise: Promise<Answer[]> }> {
     const s = await state()
     const id = Identifier.ascending("question")
 
-    log.info("asking", { id, questions: input.questions.length })
+    log.info("asking", { id, questions: input.questions.length, defer: input.defer })
 
-    return new Promise<Answer[]>((resolve, reject) => {
+    const promise = new Promise<Answer[]>((resolve, reject) => {
       const info: Request = {
         id,
         sessionID: input.sessionID,
@@ -116,8 +117,20 @@ export namespace Question {
         resolve,
         reject,
       }
-      Bus.publish(Event.Asked, info)
+      if (!input.defer) {
+        Bus.publish(Event.Asked, info)
+      }
     })
+    return { id, promise }
+  }
+
+  export async function publish(requestID: string): Promise<void> {
+    const s = await state()
+    const existing = s.pending[requestID]
+    if (existing) {
+      log.info("publishing deferred question", { requestID })
+      Bus.publish(Event.Asked, existing.info)
+    }
   }
 
   export async function reply(input: { requestID: string; answers: Answer[] }): Promise<void> {

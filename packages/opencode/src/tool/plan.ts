@@ -22,8 +22,7 @@ export const PlanExitTool = Tool.define("plan_exit", {
   async execute(_params, ctx) {
     const session = await Session.get(ctx.sessionID)
     const plan = path.relative(Instance.worktree, Session.plan(session))
-    const answers = await Question.ask({
-      sessionID: ctx.sessionID,
+    const answers = await ctx.question({
       questions: [
         {
           question: `Plan at ${plan} is complete. Would you like to switch to the build agent and start implementing?`,
@@ -35,7 +34,6 @@ export const PlanExitTool = Tool.define("plan_exit", {
           ],
         },
       ],
-      tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
     })
 
     const answer = answers[0]?.[0]
@@ -79,8 +77,7 @@ export const PlanEnterTool = Tool.define("plan_enter", {
     const session = await Session.get(ctx.sessionID)
     const plan = path.relative(Instance.worktree, Session.plan(session))
 
-    const answers = await Question.ask({
-      sessionID: ctx.sessionID,
+    const answers = await ctx.question({
       questions: [
         {
           question: `Would you like to switch to the plan agent and create a plan saved to ${plan}?`,
@@ -92,7 +89,6 @@ export const PlanEnterTool = Tool.define("plan_enter", {
           ],
         },
       ],
-      tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
     })
 
     const answer = answers[0]?.[0]
