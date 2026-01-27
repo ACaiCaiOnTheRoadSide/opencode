@@ -210,8 +210,8 @@ export namespace SessionProcessor {
                     })
 
                     if (
-                      value.error instanceof PermissionNext.RejectedError ||
-                      value.error instanceof Question.RejectedError
+                      value.error instanceof PermissionNext.RejectedError
+                      // || value.error instanceof Question.RejectedError
                     ) {
                       blocked = shouldBreak
                     }
