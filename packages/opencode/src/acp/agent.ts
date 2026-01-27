@@ -40,6 +40,7 @@ import { z } from "zod"
 import { LoadAPIKeyError } from "ai"
 import type { Event, OpencodeClient, SessionMessageResponse } from "@opencode-ai/sdk/v2"
 import { applyPatch } from "diff"
+import { toErrorCode } from "./errors"
 
 export namespace ACP {
   const log = Log.create({ service: "acp-agent" })
@@ -102,9 +103,6 @@ export namespace ACP {
     }
 
     private async handleEvent(event: Event) {
-      
-      // 打印 event 信息
-      log.error("############# handleEvent ############: ", { event })
 
       switch (event.type) {
         case "permission.asked": {
@@ -258,7 +256,6 @@ export namespace ACP {
                   },
                 })
                 .catch(async (error) => {
-                  log.error("############# failed to request permission for question from ACP", { error })
                   log.error("failed to request permission for question from ACP", {
                     error,
                     questionID: question.id,
@@ -271,8 +268,6 @@ export namespace ACP {
                   return undefined
                 })
 
-              log.error("############# received question response", { res })
-
               if (!res) {
                 await this.sdk.question.reject({
                   requestID: question.id,
@@ -282,9 +277,6 @@ export namespace ACP {
               }
 
               if (res.outcome.outcome == "cancelled") {
-                // 打印消息
-                log.error("############# sent tool_call_update message to client", { message: res.outcome.outcome })
-
                 await this.sdk.question.reject({
                   requestID: question.id,
                   directory,
@@ -620,6 +612,17 @@ export namespace ACP {
                 })
             }
           }
+          return
+        }
+
+        case "session.error": {
+          // Errors are handled synchronously in prompt() by checking message.error field
+          // This avoids the timing issue where the event arrives after prompt() returns
+          const props = event.properties
+          log.error("session error event", {
+            sessionID: props.sessionID,
+            error: props.error,
+          })
           return
         }
       }
@@ -1431,13 +1434,24 @@ export namespace ACP {
         return { name, args: rest.join(" ").trim() }
       })()
 
+      // Check if the returned message has an error and throw if so
+      const checkMessageError = (info: { error?: { name?: string; data?: unknown } }) => {
+        if (!info.error) return
+        const name = info.error.name ?? "UnknownError"
+        const data = info.error.data as { message?: string } | string | undefined
+        const message = typeof data === "string" ? data : data?.message ?? "An error occurred"
+        const code = toErrorCode(name)
+        log.error("prompt error", { sessionID, name, message, code })
+        throw new RequestError(code, message)
+      }
+
       const done = {
         stopReason: "end_turn" as const,
         _meta: {},
       }
 
       if (!cmd) {
-        await this.sdk.session.prompt({
+        const result = await this.sdk.session.prompt({
           sessionID,
           model: {
             providerID: model.providerID,
@@ -1447,6 +1461,7 @@ export namespace ACP {
           agent,
           directory,
         })
+        if (result.data) checkMessageError(result.data.info)
         return done
       }
 
@@ -1454,7 +1469,7 @@ export namespace ACP {
         .list({ directory }, { throwOnError: true })
         .then((x) => x.data!.find((c) => c.name === cmd.name))
       if (command) {
-        await this.sdk.session.command({
+        const result = await this.sdk.session.command({
           sessionID,
           command: command.name,
           arguments: cmd.args,
@@ -1462,6 +1477,7 @@ export namespace ACP {
           agent,
           directory,
         })
+        if (result.data) checkMessageError(result.data.info)
         return done
       }
 
