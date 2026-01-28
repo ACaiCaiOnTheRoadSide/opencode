@@ -208,8 +208,8 @@ export namespace ACP {
                     name: q.options[optIdx].label,
                   })
                 }
-                // Add "Other" option for custom input if enabled (default: true)
-                if (q.custom !== false) {
+                // Add "Other" only when custom is explicitly true and no options defined
+                if (q.custom === true) {
                   options.push({
                     optionId: `q${qIdx}_other`,
                     kind: "allow_once" as const,
@@ -227,7 +227,7 @@ export namespace ACP {
                 questions: question.questions.map((q) => ({
                   question: q.question,
                   header: q.header,
-                  options: q.options,
+                  options: q.custom === true ? [{ label: "Other", description: "其它" }] : q.options,
                   multiSelect: q.multiple ?? false,
                 })),
               }
@@ -236,7 +236,7 @@ export namespace ACP {
               const metaQuestions = question.questions.map((q) => ({
                 question: q.question,
                 header: q.header,
-                options: q.options,
+                options: q.custom === true && q.options.length === 0 ? [{ label: "Other", description: "其它" }] : q.options,
                 multiSelect: q.multiple ?? false,
               }))
 
@@ -388,6 +388,7 @@ export namespace ACP {
               }
             })
           this.questionQueues.set(question.sessionID, next)
+          await next
           return
         }
 
@@ -1445,6 +1446,17 @@ export namespace ACP {
         throw new RequestError(code, message)
       }
 
+      // Check SDK-level error when data is missing
+      const checkSdkError = (error: unknown) => {
+        if (!error) return
+        const err = error as { name?: string; message?: string; data?: { message?: string } }
+        const name = err.name ?? "UnknownError"
+        const message = err.message ?? err.data?.message ?? "Request failed"
+        const code = toErrorCode(name)
+        log.error("sdk error", { sessionID, name, message, code, error })
+        throw new RequestError(code, message)
+      }
+
       const done = {
         stopReason: "end_turn" as const,
         _meta: {},
@@ -1461,7 +1473,8 @@ export namespace ACP {
           agent,
           directory,
         })
-        if (result.data) checkMessageError(result.data.info)
+        if (result.data?.info) checkMessageError(result.data.info)
+        else if (result.error) checkSdkError(result.error)
         return done
       }
 
@@ -1477,7 +1490,8 @@ export namespace ACP {
           agent,
           directory,
         })
-        if (result.data) checkMessageError(result.data.info)
+        if (result.data?.info) checkMessageError(result.data.info)
+        else if (result.error) checkSdkError(result.error)
         return done
       }
 
