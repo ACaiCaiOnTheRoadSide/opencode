@@ -163,5 +163,8 @@ async function createToolContext(agent: Agent.Info) {
         }
       }
     },
+    async question() {
+      return []
+    },
   }
 }

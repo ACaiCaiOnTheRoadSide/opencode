@@ -18,6 +18,7 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => [],
 }
 
 const projectRoot = path.join(__dirname, "../..")

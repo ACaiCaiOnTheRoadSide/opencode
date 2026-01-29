@@ -13,13 +13,13 @@ async function rejectAll() {
   }
 }
 
-test("ask - returns pending promise", async () => {
+test("ask - returns id and promise", async () => {
   await using tmp = await tmpdir({ git: true })
   await Instance.provide({
     directory: tmp.path,
     fn: async () => {
-      const promise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { id, promise } = await Question.ask({
+        sessionID: "ses_test",
         questions: [
           {
             question: "What would you like to do?",
@@ -31,6 +31,7 @@ test("ask - returns pending promise", async () => {
           },
         ],
       })
+      expect(id).toStartWith("que_")
       expect(promise).toBeInstanceOf(Promise)
       await rejectAll()
       await promise.catch(() => {})
@@ -54,8 +55,8 @@ test("ask - adds to pending list", async () => {
         },
       ]
 
-      const askPromise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { promise } = await Question.ask({
+        sessionID: "ses_test",
         questions,
       })
 
@@ -63,7 +64,7 @@ test("ask - adds to pending list", async () => {
       expect(pending.length).toBe(1)
       expect(pending[0].questions).toEqual(questions)
       await rejectAll()
-      await askPromise.catch(() => {})
+      await promise.catch(() => {})
     },
   })
 })
@@ -86,8 +87,8 @@ test("reply - resolves the pending ask with answers", async () => {
         },
       ]
 
-      const askPromise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { promise } = await Question.ask({
+        sessionID: "ses_test",
         questions,
       })
 
@@ -99,7 +100,7 @@ test("reply - resolves the pending ask with answers", async () => {
         answers: [["Option 1"]],
       })
 
-      const answers = await askPromise
+      const answers = await promise
       expect(answers).toEqual([["Option 1"]])
     },
   })
@@ -110,8 +111,8 @@ test("reply - removes from pending list", async () => {
   await Instance.provide({
     directory: tmp.path,
     fn: async () => {
-      const askPromise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { promise } = await Question.ask({
+        sessionID: "ses_test",
         questions: [
           {
             question: "What would you like to do?",
@@ -131,7 +132,7 @@ test("reply - removes from pending list", async () => {
         requestID: pending[0].id,
         answers: [["Option 1"]],
       })
-      await askPromise
+      await promise
 
       const pendingAfter = await Question.list()
       expect(pendingAfter.length).toBe(0)
@@ -160,8 +161,8 @@ test("reject - throws RejectedError", async () => {
   await Instance.provide({
     directory: tmp.path,
     fn: async () => {
-      const askPromise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { promise } = await Question.ask({
+        sessionID: "ses_test",
         questions: [
           {
             question: "What would you like to do?",
@@ -177,7 +178,7 @@ test("reject - throws RejectedError", async () => {
       const pending = await Question.list()
       await Question.reject(pending[0].id)
 
-      await expect(askPromise).rejects.toBeInstanceOf(Question.RejectedError)
+      await expect(promise).rejects.toBeInstanceOf(Question.RejectedError)
     },
   })
 })
@@ -187,8 +188,8 @@ test("reject - removes from pending list", async () => {
   await Instance.provide({
     directory: tmp.path,
     fn: async () => {
-      const askPromise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { promise } = await Question.ask({
+        sessionID: "ses_test",
         questions: [
           {
             question: "What would you like to do?",
@@ -205,7 +206,7 @@ test("reject - removes from pending list", async () => {
       expect(pending.length).toBe(1)
 
       await Question.reject(pending[0].id)
-      askPromise.catch(() => {}) // Ignore rejection
+      promise.catch(() => {}) // Ignore rejection
 
       const pendingAfter = await Question.list()
       expect(pendingAfter.length).toBe(0)
@@ -250,8 +251,8 @@ test("ask - handles multiple questions", async () => {
         },
       ]
 
-      const askPromise = Question.ask({
-        sessionID: SessionID.make("ses_test"),
+      const { promise } = await Question.ask({
+        sessionID: "ses_test",
         questions,
       })
 
@@ -262,7 +263,7 @@ test("ask - handles multiple questions", async () => {
         answers: [["Build"], ["Dev"]],
       })
 
-      const answers = await askPromise
+      const answers = await promise
       expect(answers).toEqual([["Build"], ["Dev"]])
     },
   })
@@ -275,8 +276,8 @@ test("list - returns all pending requests", async () => {
   await Instance.provide({
     directory: tmp.path,
     fn: async () => {
-      const p1 = Question.ask({
-        sessionID: SessionID.make("ses_test1"),
+      const { promise: p1 } = await Question.ask({
+        sessionID: "ses_test1",
         questions: [
           {
             question: "Question 1?",
@@ -286,8 +287,8 @@ test("list - returns all pending requests", async () => {
         ],
       })
 
-      const p2 = Question.ask({
-        sessionID: SessionID.make("ses_test2"),
+      const { promise: p2 } = await Question.ask({
+        sessionID: "ses_test2",
         questions: [
           {
             question: "Question 2?",

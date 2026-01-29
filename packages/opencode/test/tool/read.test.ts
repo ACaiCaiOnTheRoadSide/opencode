@@ -19,6 +19,7 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => [],
 }
 
 describe("tool.read external_directory permission", () => {
