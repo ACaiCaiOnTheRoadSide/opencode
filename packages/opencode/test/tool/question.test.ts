@@ -1,7 +1,7 @@
-import { describe, expect, test, spyOn, beforeEach, afterEach } from "bun:test"
-import { z } from "zod"
+import { describe, expect, test, beforeEach } from "bun:test"
 import { QuestionTool } from "../../src/tool/question"
-import * as QuestionModule from "../../src/question"
+
+let questionAnswers: string[][] = []
 
 const ctx = {
   sessionID: "test-session",
@@ -12,19 +12,12 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => questionAnswers,
 }
 
 describe("tool.question", () => {
-  let askSpy: any
-
   beforeEach(() => {
-    askSpy = spyOn(QuestionModule.Question, "ask").mockImplementation(async () => {
-      return []
-    })
-  })
-
-  afterEach(() => {
-    askSpy.mockRestore()
+    questionAnswers = []
   })
 
   test("should successfully execute with valid question parameters", async () => {
@@ -41,10 +34,9 @@ describe("tool.question", () => {
       },
     ]
 
-    askSpy.mockResolvedValueOnce([["Red"]])
+    questionAnswers = [["Red"]]
 
     const result = await tool.execute({ questions }, ctx)
-    expect(askSpy).toHaveBeenCalledTimes(1)
     expect(result.title).toBe("Asked 1 question")
   })
 
@@ -58,7 +50,7 @@ describe("tool.question", () => {
       },
     ]
 
-    askSpy.mockResolvedValueOnce([["Dog"]])
+    questionAnswers = [["Dog"]]
 
     const result = await tool.execute({ questions }, ctx)
     expect(result.output).toContain(`"What is your favorite animal?"="Dog"`)
