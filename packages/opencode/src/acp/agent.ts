@@ -54,6 +54,7 @@ const DEFAULT_VARIANT_VALUE = "default"
 
 export namespace ACP {
   const log = Log.create({ service: "acp-agent" })
+  const agents = new Set<Agent>()
 
   async function getContextLimit(
     sdk: OpencodeClient,
@@ -126,8 +127,16 @@ export namespace ACP {
   export async function init({ sdk: _sdk }: { sdk: OpencodeClient }) {
     return {
       create: (connection: AgentSideConnection, fullConfig: ACPConfig) => {
-        return new Agent(connection, fullConfig)
+        const agent = new Agent(connection, fullConfig)
+        agents.add(agent)
+        return agent
       },
+    }
+  }
+
+  export function getAgentForSession(sessionID: string): Agent | undefined {
+    for (const agent of agents) {
+      if (agent.hasSession(sessionID)) return agent
     }
   }
 
@@ -481,6 +490,10 @@ export namespace ACP {
               case "running":
                 // question tool 不需要用户确认
                 if (part.tool === "question") {
+                  return
+                }
+                // task tool updates are forwarded via task.ts with subagent details
+                if (part.tool === "task") {
                   return
                 }
                 const output = this.bashOutput(part)
@@ -1722,9 +1735,21 @@ export namespace ACP {
         { throwOnError: true },
       )
     }
+
+    hasSession(sessionID: string): boolean {
+      return this.sessionManager.tryGet(sessionID) !== undefined
+    }
+
+    async sendSessionUpdate(params: Parameters<AgentSideConnection["sessionUpdate"]>[0]) {
+      await this.connection
+        .sessionUpdate(params)
+        .catch((error) => {
+          log.error("failed to send session update to ACP", { error, sessionId: params.sessionId })
+        })
+    }
   }
 
-  function toToolKind(toolName: string): ToolKind {
+  export function toToolKind(toolName: string): ToolKind {
     const tool = toolName.toLocaleLowerCase()
     switch (tool) {
       case "bash":
@@ -1752,7 +1777,7 @@ export namespace ACP {
     }
   }
 
-  function toLocations(toolName: string, input: Record<string, any>): { path: string }[] {
+  export function toLocations(toolName: string, input: Record<string, any>): { path: string }[] {
     const tool = toolName.toLocaleLowerCase()
     switch (tool) {
       case "read":
