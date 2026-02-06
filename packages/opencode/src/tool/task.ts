@@ -11,6 +11,8 @@ import { iife } from "@/util/iife"
 import { defer } from "@/util/defer"
 import { Config } from "../config/config"
 import { PermissionNext } from "@/permission/next"
+import { ACP } from "../acp/agent"
+import { Log } from "../util/log"
 
 const parameters = z.object({
   description: z.string().describe("A short (3-5 words) description of the task"),
@@ -114,6 +116,7 @@ export const TaskTool = Tool.define("task", async (ctx) => {
 
       const messageID = Identifier.ascending("message")
       const parts: Record<string, { id: string; tool: string; state: { status: string; title?: string } }> = {}
+      const acp = ACP.getAgentForSession(ctx.sessionID)
       const unsub = Bus.subscribe(MessageV2.Event.PartUpdated, async (evt) => {
         if (evt.properties.part.sessionID !== session.id) return
         if (evt.properties.part.messageID === messageID) return
@@ -135,6 +138,100 @@ export const TaskTool = Tool.define("task", async (ctx) => {
             model,
           },
         })
+
+        // Forward child tool events to ACP client with per-tool callIDs
+        if (acp && ctx.callID) {
+          const meta = {
+            opencode: {
+              toolName: "Task",
+              parentCallId: ctx.callID,
+              sessionId: session.id,
+            },
+          }
+          if (part.state.status === "pending") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: part.callID,
+                title: part.tool,
+                kind: ACP.toToolKind(part.tool),
+                status: "pending",
+                locations: [],
+                rawInput: {},
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "running") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "in_progress",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                locations: ACP.toLocations(part.tool, part.state.input),
+                rawInput: part.state.input,
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "completed") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "completed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.state.title,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.output,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  output: part.state.output,
+                  metadata: part.state.metadata,
+                },
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "error") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "failed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.error,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  error: part.state.error,
+                },
+                _meta: meta,
+              },
+            })
+          }
+        }
       })
 
       function cancel() {
