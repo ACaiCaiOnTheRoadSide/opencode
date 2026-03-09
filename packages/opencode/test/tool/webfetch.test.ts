@@ -14,6 +14,7 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => [],
 }
 
 async function withFetch(
