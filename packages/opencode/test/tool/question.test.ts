@@ -1,5 +1,6 @@
 import { describe, expect, test, beforeEach } from "bun:test"
 import { QuestionTool } from "../../src/tool/question"
+import { SessionID, MessageID } from "../../src/session/schema"
 
 let questionAnswers: string[][] = []
 

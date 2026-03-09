@@ -120,7 +120,7 @@ export const TaskTool = Tool.define("task", async (ctx) => {
         },
       })
 
-      const messageID = Identifier.ascending("message")
+      const messageID = MessageID.ascending()
       const parts: Record<string, { id: string; tool: string; state: { status: string; title?: string } }> = {}
       const acp = ACP.getAgentForSession(ctx.sessionID)
       const unsub = Bus.subscribe(MessageV2.Event.PartUpdated, async (evt) => {

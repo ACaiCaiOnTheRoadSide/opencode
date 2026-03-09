@@ -58,7 +58,7 @@ export namespace SessionProcessor {
       },
       async queueQuestion(req: {
         questions: Question.Info[]
-        tool?: { messageID: string; callID: string }
+        tool?: { messageID: MessageID; callID: string }
       }): Promise<{ id: string; promise: Promise<Question.Answer[]> }> {
         await result.finishCurrentText()
         const { id, promise } = await Question.ask({

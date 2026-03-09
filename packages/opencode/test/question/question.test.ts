@@ -19,7 +19,7 @@ test("ask - returns id and promise", async () => {
     directory: tmp.path,
     fn: async () => {
       const { id, promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions: [
           {
             question: "What would you like to do?",
@@ -56,7 +56,7 @@ test("ask - adds to pending list", async () => {
       ]
 
       const { promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions,
       })
 
@@ -88,7 +88,7 @@ test("reply - resolves the pending ask with answers", async () => {
       ]
 
       const { promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions,
       })
 
@@ -112,7 +112,7 @@ test("reply - removes from pending list", async () => {
     directory: tmp.path,
     fn: async () => {
       const { promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions: [
           {
             question: "What would you like to do?",
@@ -162,7 +162,7 @@ test("reject - throws RejectedError", async () => {
     directory: tmp.path,
     fn: async () => {
       const { promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions: [
           {
             question: "What would you like to do?",
@@ -189,7 +189,7 @@ test("reject - removes from pending list", async () => {
     directory: tmp.path,
     fn: async () => {
       const { promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions: [
           {
             question: "What would you like to do?",
@@ -252,7 +252,7 @@ test("ask - handles multiple questions", async () => {
       ]
 
       const { promise } = await Question.ask({
-        sessionID: "ses_test",
+        sessionID: SessionID.make("ses_test"),
         questions,
       })
 
@@ -277,7 +277,7 @@ test("list - returns all pending requests", async () => {
     directory: tmp.path,
     fn: async () => {
       const { promise: p1 } = await Question.ask({
-        sessionID: "ses_test1",
+        sessionID: SessionID.make("ses_test1"),
         questions: [
           {
             question: "Question 1?",
@@ -288,7 +288,7 @@ test("list - returns all pending requests", async () => {
       })
 
       const { promise: p2 } = await Question.ask({
-        sessionID: "ses_test2",
+        sessionID: SessionID.make("ses_test2"),
         questions: [
           {
             question: "Question 2?",

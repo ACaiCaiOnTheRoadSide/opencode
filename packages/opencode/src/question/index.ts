@@ -1,8 +1,24 @@
 import { Effect } from "effect"
 import { runtime } from "@/effect/runtime"
 import * as S from "./service"
-import type { QuestionID } from "./schema"
+import { QuestionID } from "./schema"
 import type { SessionID, MessageID } from "@/session/schema"
+import { Identifier } from "@/id/id"
+import { Bus } from "@/bus"
+import { Log } from "@/util/log"
+
+const log = Log.create({ service: "question" })
+
+interface PendingEntry {
+  info: S.Request
+  resolve: (value: S.Answer[]) => void
+  reject: (reason: any) => void
+}
+
+const _state = { pending: {} as Record<string, PendingEntry> }
+function state() {
+  return Promise.resolve(_state)
+}
 
 function runPromise<A, E>(f: (service: S.QuestionService.Service) => Effect.Effect<A, E>) {
   return runtime.runPromise(S.QuestionService.use(f))
@@ -25,7 +41,7 @@ export namespace Question {
   export async function ask(input: {
     sessionID: SessionID
     questions: Info[]
-    tool?: { messageID: string; callID: string }
+    tool?: { messageID: MessageID; callID: string }
     defer?: boolean
   }): Promise<{ id: string; promise: Promise<Answer[]> }> {
     const s = await state()
@@ -35,7 +51,7 @@ export namespace Question {
 
     const promise = new Promise<Answer[]>((resolve, reject) => {
       const info: Request = {
-        id,
+        id: QuestionID.make(id),
         sessionID: input.sessionID,
         questions: input.questions,
         tool: input.tool,
