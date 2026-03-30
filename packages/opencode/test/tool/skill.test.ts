@@ -16,6 +16,7 @@ const baseCtx: Omit<Tool.Context, "ask"> = {
   abort: AbortSignal.any([]),
   messages: [],
   metadata: () => {},
+  question: async () => [],
 }
 
 afterEach(async () => {

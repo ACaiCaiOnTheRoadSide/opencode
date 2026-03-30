@@ -163,5 +163,8 @@ async function createToolContext(agent: Agent.Info) {
         }
       }
     },
+    async question(req: { questions: any[] }) {
+      throw new Error("Questions are not supported in debug context")
+    },
   }
 }

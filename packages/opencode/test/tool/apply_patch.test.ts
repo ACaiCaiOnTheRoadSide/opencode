@@ -14,6 +14,7 @@ const baseCtx = {
   abort: AbortSignal.any([]),
   messages: [],
   metadata: () => {},
+  question: async () => [] as string[][],
 }
 
 type AskInput = {

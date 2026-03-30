@@ -443,6 +443,11 @@ export namespace SessionPrompt {
               ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
             })
           },
+          async question(req) {
+            // For task context, we don't support deferred questions
+            // This is a simplified version that directly waits for answers
+            throw new Error("Questions are not supported in task context")
+          },
         }
         const result = await taskTool.execute(taskArgs, taskCtx).catch((error) => {
           executionError = error
@@ -787,6 +792,12 @@ export namespace SessionPrompt {
           tool: { messageID: input.processor.message.id, callID: options.toolCallId },
           ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
         })
+      },
+      async question(req) {
+        return input.processor.queueQuestion({
+          questions: req.questions,
+          tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+        }).then(q => q.promise)
       },
     })
 
@@ -1162,6 +1173,9 @@ export namespace SessionPrompt {
                       messages: [],
                       metadata: async () => {},
                       ask: async () => {},
+                      question: async () => {
+                        throw new Error("Questions are not supported in this context")
+                      },
                     }
                     const result = await t.execute(args, readCtx)
                     pieces.push({
@@ -1221,6 +1235,9 @@ export namespace SessionPrompt {
                   messages: [],
                   metadata: async () => {},
                   ask: async () => {},
+                  question: async () => {
+                    throw new Error("Questions are not supported in this context")
+                  },
                 }
                 const result = await ReadTool.init().then((t) => t.execute(args, listCtx))
                 return [

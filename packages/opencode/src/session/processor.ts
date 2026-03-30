@@ -35,6 +35,8 @@ export namespace SessionProcessor {
     let blocked = false
     let attempt = 0
     let needsCompaction = false
+    let currentText: MessageV2.TextPart | undefined
+    const pendingQuestions: Array<{ id: string; promise: Promise<Question.Answer[]> }> = []
 
     const result = {
       get message() {
@@ -43,13 +45,50 @@ export namespace SessionProcessor {
       partFromToolCall(toolCallID: string) {
         return toolcalls[toolCallID]
       },
+      async finishCurrentText() {
+        if (currentText) {
+          currentText.text = currentText.text.trimEnd()
+          currentText.time = {
+            start: currentText.time?.start ?? Date.now(),
+            end: Date.now(),
+          }
+          await Session.updatePart(currentText)
+          currentText = undefined
+        }
+      },
+      async queueQuestion(req: {
+        questions: Question.Info[]
+        tool?: { messageID: MessageID; callID: string }
+      }): Promise<{ id: string; promise: Promise<Question.Answer[]> }> {
+        await result.finishCurrentText()
+        const response = await Question.ask({
+          sessionID: input.sessionID,
+          questions: req.questions,
+          tool: req.tool,
+          defer: true,
+        })
+        // Handle deferred response
+        const { id, promise } = response as { id: any; promise: Promise<Question.Answer[]> }
+        pendingQuestions.push({ id, promise })
+        return { id: String(id), promise }
+      },
+      async publishPendingQuestions() {
+        for (const q of pendingQuestions) {
+          try {
+            await Question.publish(q.id as any)
+          } catch (error) {
+            // Ignore errors in publishing
+          }
+        }
+        pendingQuestions.length = 0
+      },
       async process(streamInput: LLM.StreamInput) {
         log.info("process")
         needsCompaction = false
         const shouldBreak = (await Config.get()).experimental?.continue_loop_on_deny !== true
         while (true) {
           try {
-            let currentText: MessageV2.TextPart | undefined
+            currentText = undefined
             let reasoningMap: Record<string, MessageV2.ReasoningPart> = {}
             const stream = await LLM.stream(streamInput)
 
@@ -110,6 +149,8 @@ export namespace SessionProcessor {
                   break
 
                 case "tool-input-start":
+                  // Finalize any in-progress text before tool execution starts
+                  await result.finishCurrentText()
                   const part = await Session.updatePart({
                     id: toolcalls[value.id]?.id ?? PartID.ascending(),
                     messageID: input.assistantMessage.id,
@@ -176,6 +217,10 @@ export namespace SessionProcessor {
                       })
                     }
                   }
+
+                  // Publish any pending questions now that tool-call update is sent
+                  await result.publishPendingQuestions()
+
                   break
                 }
                 case "tool-result": {

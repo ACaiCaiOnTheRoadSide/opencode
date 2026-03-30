@@ -13,6 +13,9 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => {
+    throw new Error("Questions not supported in test")
+  },
 }
 
 describe("tool.question", () => {

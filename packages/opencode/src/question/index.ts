@@ -85,6 +85,7 @@ export namespace Question {
   interface PendingEntry {
     info: Request
     deferred: Deferred.Deferred<Answer[], RejectedError>
+    published: boolean
   }
 
   interface State {
@@ -98,7 +99,9 @@ export namespace Question {
       sessionID: SessionID
       questions: Info[]
       tool?: { messageID: MessageID; callID: string }
-    }) => Effect.Effect<Answer[], RejectedError>
+      defer?: boolean
+    }) => Effect.Effect<any, RejectedError>
+    readonly publish: (requestID: QuestionID) => Effect.Effect<void>
     readonly reply: (input: { requestID: QuestionID; answers: Answer[] }) => Effect.Effect<void>
     readonly reject: (requestID: QuestionID) => Effect.Effect<void>
     readonly list: () => Effect.Effect<Request[]>
@@ -132,10 +135,11 @@ export namespace Question {
         sessionID: SessionID
         questions: Info[]
         tool?: { messageID: MessageID; callID: string }
+        defer?: boolean
       }) {
         const pending = (yield* InstanceState.get(state)).pending
         const id = QuestionID.ascending()
-        log.info("asking", { id, questions: input.questions.length })
+        log.info("asking", { id, questions: input.questions.length, defer: input.defer })
 
         const deferred = yield* Deferred.make<Answer[], RejectedError>()
         const info: Request = {
@@ -144,8 +148,15 @@ export namespace Question {
           questions: input.questions,
           tool: input.tool,
         }
-        pending.set(id, { info, deferred })
+        pending.set(id, { info, deferred, published: false })
+
+        // If defer is true, return immediately with id and promise
+        if (input.defer) {
+          return { id, promise: Deferred.await(deferred) }
+        }
+
         Bus.publish(Event.Asked, info)
+        pending.get(id)!.published = true
 
         return yield* Effect.ensuring(
           Deferred.await(deferred),
@@ -153,6 +164,22 @@ export namespace Question {
             pending.delete(id)
           }),
         )
+      })
+
+      const publish = Effect.fn("Question.publish")(function* (requestID: QuestionID) {
+        const pending = (yield* InstanceState.get(state)).pending
+        const existing = pending.get(requestID)
+        if (!existing) {
+          log.warn("publish for unknown request", { requestID })
+          return
+        }
+        if (existing.published) {
+          log.warn("request already published", { requestID })
+          return
+        }
+        existing.published = true
+        log.info("publishing deferred question", { requestID })
+        Bus.publish(Event.Asked, existing.info)
       })
 
       const reply = Effect.fn("Question.reply")(function* (input: { requestID: QuestionID; answers: Answer[] }) {
@@ -193,7 +220,7 @@ export namespace Question {
         return Array.from(pending.values(), (x) => x.info)
       })
 
-      return Service.of({ ask, reply, reject, list })
+      return Service.of({ ask, publish, reply, reject, list })
     }),
   )
 
@@ -203,8 +230,13 @@ export namespace Question {
     sessionID: SessionID
     questions: Info[]
     tool?: { messageID: MessageID; callID: string }
-  }): Promise<Answer[]> {
+    defer?: boolean
+  }): Promise<any> {
     return runPromise((s) => s.ask(input))
+  }
+
+  export async function publish(requestID: QuestionID) {
+    return runPromise((s) => s.publish(requestID))
   }
 
   export async function reply(input: { requestID: QuestionID; answers: Answer[] }) {

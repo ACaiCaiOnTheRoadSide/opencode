@@ -15,6 +15,9 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => {
+    throw new Error("Questions are not supported in test context")
+  },
 }
 
 const MB = 1024 * 1024
