@@ -198,6 +198,7 @@ describe("tool.task", () => {
               messages: [],
               metadata() {},
               ask: async () => {},
+              question: async () => [],
             },
           ),
         )
@@ -250,6 +251,7 @@ describe("tool.task", () => {
                 ask: async (input) => {
                   calls.push(input)
                 },
+                question: async () => [],
               },
             ),
           )
@@ -310,6 +312,7 @@ describe("tool.task", () => {
               messages: [],
               metadata() {},
               ask: async () => {},
+              question: async () => [],
             },
           ),
         )
@@ -363,6 +366,7 @@ describe("tool.task", () => {
                 messages: [],
                 metadata() {},
                 ask: async () => {},
+                question: async () => [],
               },
             ),
           )

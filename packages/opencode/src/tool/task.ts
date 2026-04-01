@@ -9,6 +9,8 @@ import { SessionPrompt } from "../session/prompt"
 import { Config } from "../config/config"
 import { Permission } from "@/permission"
 import { Effect } from "effect"
+import { ACP } from "../acp/agent"
+import { Bus } from "../bus"
 
 const id = "task"
 
@@ -114,6 +116,123 @@ export const TaskTool = Tool.defineEffect(
       })
 
       const messageID = MessageID.ascending()
+      const parts: Record<string, { id: string; tool: string; state: { status: string; title?: string } }> = {}
+      const acp = ACP.getAgentForSession(ctx.sessionID)
+      const unsub = Bus.subscribe(MessageV2.Event.PartUpdated, async (evt) => {
+        if (evt.properties.part.sessionID !== nextSession.id) return
+        if (evt.properties.part.messageID === messageID) return
+        if (evt.properties.part.type !== "tool") return
+        const part = evt.properties.part
+        parts[part.id] = {
+          id: part.id,
+          tool: part.tool,
+          state: {
+            status: part.state.status,
+            title: part.state.status === "completed" ? part.state.title : undefined,
+          },
+        }
+        ctx.metadata({
+          title: params.description,
+          metadata: {
+            sessionId: nextSession.id,
+            model,
+          },
+        })
+
+        // Forward child tool events to ACP client with per-tool callIDs
+        if (acp && ctx.callID) {
+          const meta = {
+            opencode: {
+              toolName: "Task",
+              parentCallId: ctx.callID,
+              sessionId: nextSession.id,
+            },
+          }
+          if (part.state.status === "pending") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: part.callID,
+                title: part.tool,
+                kind: ACP.toToolKind(part.tool),
+                status: "pending",
+                locations: [],
+                rawInput: {},
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "running") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "in_progress",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                locations: ACP.toLocations(part.tool, part.state.input),
+                rawInput: part.state.input,
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "completed") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "completed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.state.title,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.output,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  output: part.state.output,
+                  metadata: part.state.metadata,
+                },
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "error") {
+            acp.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "failed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.error,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  error: part.state.error,
+                },
+                _meta: meta,
+              },
+            })
+          }
+        }
+      })
 
       function cancel() {
         SessionPrompt.cancel(nextSession.id)

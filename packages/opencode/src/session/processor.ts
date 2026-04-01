@@ -12,12 +12,13 @@ import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
-import type { SessionID } from "./schema"
+import type { SessionID, MessageID } from "./schema"
 import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
 import { Question } from "@/question"
+import { QuestionID } from "@/question/schema"
 
 export namespace SessionProcessor {
   const DOOM_LOOP_THRESHOLD = 3
@@ -31,6 +32,11 @@ export namespace SessionProcessor {
     readonly message: MessageV2.Assistant
     readonly partFromToolCall: (toolCallID: string) => MessageV2.ToolPart | undefined
     readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
+    readonly queueQuestion: (input: {
+      questions: Question.Info[]
+      tool?: { messageID: MessageID; callID: string }
+    }) => Promise<{ id: QuestionID; promise: Promise<Question.Answer[]> }>
+    readonly publishPendingQuestions: () => void
   }
 
   type Input = {
@@ -99,6 +105,8 @@ export namespace SessionProcessor {
           currentText: undefined,
           reasoningMap: {},
         }
+
+        const pendingQuestions: { id: QuestionID; promise: Promise<Question.Answer[]> }[] = []
         let aborted = false
 
         const parse = (e: unknown) =>
@@ -185,6 +193,9 @@ export namespace SessionProcessor {
                   ? { ...value.providerMetadata, providerExecuted: true }
                   : value.providerMetadata,
               } satisfies MessageV2.ToolPart)
+
+              // Publish any pending questions now that tool-call update is sent
+              yield* publishPendingQuestions()
 
               const parts = MessageV2.parts(ctx.assistantMessage.id)
               const recentParts = parts.slice(-DOOM_LOOP_THRESHOLD)
@@ -477,10 +488,40 @@ export namespace SessionProcessor {
             )
 
             if (ctx.needsCompaction) return "compact"
-            if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+            if (ctx.blocked || ctx.assistantMessage.error || aborted) {
+              log.info("process stop", {
+                sessionID: ctx.sessionID,
+                blocked: ctx.blocked,
+                error: ctx.assistantMessage.error,
+                aborted,
+              })
+              return "stop"
+            }
             return "continue"
           })
         })
+
+        const publishPendingQuestions = () =>
+          Effect.sync(() => {
+            for (const q of pendingQuestions) {
+              Question.publish(q.id)
+            }
+            pendingQuestions.length = 0
+          })
+
+        const queueQuestion = async (input: {
+          questions: Question.Info[]
+          tool?: { messageID: MessageID; callID: string }
+        }) => {
+          const { id, promise } = await Question.ask({
+            sessionID: ctx.sessionID,
+            questions: input.questions,
+            tool: input.tool,
+            defer: true,
+          })
+          pendingQuestions.push({ id, promise })
+          return { id, promise }
+        }
 
         return {
           get message() {
@@ -490,6 +531,8 @@ export namespace SessionProcessor {
             return ctx.toolcalls[toolCallID]
           },
           process,
+          queueQuestion,
+          publishPendingQuestions,
         } satisfies Handle
       })
 

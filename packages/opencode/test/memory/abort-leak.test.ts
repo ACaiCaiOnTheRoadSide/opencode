@@ -15,6 +15,7 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => [] as any,
 }
 
 const MB = 1024 * 1024

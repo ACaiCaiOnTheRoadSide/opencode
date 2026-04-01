@@ -17,6 +17,7 @@ const baseCtx: Omit<Tool.Context, "ask"> = {
   abort: AbortSignal.any([]),
   messages: [],
   metadata: () => {},
+  question: async () => [] as any,
 }
 
 afterEach(async () => {
@@ -146,6 +147,7 @@ Use this skill.
             ask: async (req) => {
               requests.push(req)
             },
+            question: async () => [] as any,
           }
 
           const result = await tool.execute({ name: "tool-skill" }, ctx)

@@ -14,6 +14,7 @@ const baseCtx = {
   abort: AbortSignal.any([]),
   messages: [],
   metadata: () => {},
+  question: async () => [] as any,
 }
 
 type AskInput = {
@@ -37,6 +38,7 @@ type AskInput = {
 
 type ToolCtx = typeof baseCtx & {
   ask: (input: AskInput) => Promise<void>
+  question: (input: { questions: any[] }) => Promise<any[]>
 }
 
 const execute = async (params: { patchText: string }, ctx: ToolCtx) => {
@@ -51,6 +53,7 @@ const makeCtx = () => {
     ask: async (input) => {
       calls.push(input)
     },
+    question: async () => [] as any,
   }
 
   return { ctx, calls }

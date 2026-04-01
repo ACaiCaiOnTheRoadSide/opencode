@@ -17,6 +17,7 @@ import { tmpdir } from "../fixture/fixture"
 import { Session } from "../../src/session"
 import { MessageV2 } from "../../src/session/message-v2"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
+import { QuestionID } from "../../src/question/schema"
 import { SessionStatus } from "../../src/session/status"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import type { Provider } from "../../src/provider/provider"
@@ -151,6 +152,8 @@ function fake(
       }
     },
     process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
+    publishPendingQuestions: () => {},
+    queueQuestion: async (_input) => ({ id: QuestionID.make("q_test"), promise: Promise.resolve([]) }),
   } satisfies SessionProcessorModule.SessionProcessor.Handle
 }
 

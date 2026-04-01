@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import type { MessageV2 } from "../session/message-v2"
 import type { Permission } from "../permission"
 import type { SessionID, MessageID } from "../session/schema"
+import type { Question } from "../question"
 import { Truncate } from "./truncate"
 import { Agent } from "@/agent/agent"
 
@@ -24,6 +25,7 @@ export namespace Tool {
     messages: MessageV2.WithParts[]
     metadata(input: { title?: string; metadata?: M }): void
     ask(input: Omit<Permission.Request, "id" | "sessionID" | "tool">): Promise<void>
+    question(input: { questions: Question.Info[] }): Promise<Question.Answer[]>
   }
 
   export interface Def<Parameters extends z.ZodType = z.ZodType, M extends Metadata = Metadata> {

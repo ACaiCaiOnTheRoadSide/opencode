@@ -90,7 +90,7 @@ test("reply - resolves the pending ask with answers", async () => {
         },
       ]
 
-      const askPromise = Question.ask({
+      const { promise: askPromise } = await Question.ask({
         sessionID: SessionID.make("ses_test"),
         questions,
       })
@@ -254,7 +254,7 @@ test("ask - handles multiple questions", async () => {
         },
       ]
 
-      const askPromise = Question.ask({
+      const { promise: askPromise } = await Question.ask({
         sessionID: SessionID.make("ses_test"),
         questions,
       })
