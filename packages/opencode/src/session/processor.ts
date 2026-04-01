@@ -12,12 +12,13 @@ import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
-import type { SessionID } from "./schema"
+import type { SessionID, MessageID } from "./schema"
 import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
 import { Question } from "@/question"
+import { QuestionID } from "@/question/schema"
 
 export namespace SessionProcessor {
   const DOOM_LOOP_THRESHOLD = 3
@@ -32,6 +33,11 @@ export namespace SessionProcessor {
     readonly partFromToolCall: (toolCallID: string) => MessageV2.ToolPart | undefined
     readonly abort: () => Effect.Effect<void>
     readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
+    readonly queueQuestion: (input: {
+      questions: Question.Info[]
+      tool?: { messageID: MessageID; callID: string }
+    }) => Promise<{ id: QuestionID; promise: Promise<Question.Answer[]> }>
+    readonly publishPendingQuestions: () => void
   }
 
   type Input = {
@@ -96,6 +102,8 @@ export namespace SessionProcessor {
           currentText: undefined,
           reasoningMap: {},
         }
+
+        const pendingQuestions: { id: QuestionID; promise: Promise<Question.Answer[]> }[] = []
         let aborted = false
 
         const parse = (e: unknown) =>
@@ -179,6 +187,9 @@ export namespace SessionProcessor {
                 state: { status: "running", input: value.input, time: { start: Date.now() } },
                 metadata: value.providerMetadata,
               } satisfies MessageV2.ToolPart)
+
+              // Publish any pending questions now that tool-call update is sent
+              yield* publishPendingQuestions()
 
               const parts = yield* Effect.promise(() => MessageV2.parts(ctx.assistantMessage.id))
               const recentParts = parts.slice(-DOOM_LOOP_THRESHOLD)
@@ -485,6 +496,28 @@ export namespace SessionProcessor {
           }).pipe(Effect.onInterrupt(() => abort().pipe(Effect.asVoid)))
         })
 
+        const publishPendingQuestions = () =>
+          Effect.sync(() => {
+            for (const q of pendingQuestions) {
+              Question.publish(q.id)
+            }
+            pendingQuestions.length = 0
+          })
+
+        const queueQuestion = async (input: {
+          questions: Question.Info[]
+          tool?: { messageID: MessageID; callID: string }
+        }) => {
+          const { id, promise } = await Question.ask({
+            sessionID: ctx.sessionID,
+            questions: input.questions,
+            tool: input.tool,
+            defer: true,
+          })
+          pendingQuestions.push({ id, promise })
+          return { id, promise }
+        }
+
         return {
           get message() {
             return ctx.assistantMessage
@@ -494,6 +527,8 @@ export namespace SessionProcessor {
           },
           abort,
           process,
+          queueQuestion,
+          publishPendingQuestions,
         } satisfies Handle
       })
 

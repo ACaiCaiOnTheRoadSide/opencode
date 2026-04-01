@@ -4,28 +4,17 @@ import { QuestionTool } from "../../src/tool/question"
 import * as QuestionModule from "../../src/question"
 import { SessionID, MessageID } from "../../src/session/schema"
 
-const ctx = {
-  sessionID: SessionID.make("ses_test-session"),
-  messageID: MessageID.make("test-message"),
-  callID: "test-call",
-  agent: "test-agent",
-  abort: AbortSignal.any([]),
-  messages: [],
-  metadata: () => {},
-  ask: async () => {},
-}
-
 describe("tool.question", () => {
-  let askSpy: any
+  let questionSpy: any
 
   beforeEach(() => {
-    askSpy = spyOn(QuestionModule.Question, "ask").mockImplementation(async () => {
-      return []
+    questionSpy = spyOn(QuestionModule.Question as any, "ask").mockImplementation(async () => {
+      return { id: "q_test", promise: Promise.resolve([]) }
     })
   })
 
   afterEach(() => {
-    askSpy.mockRestore()
+    questionSpy.mockRestore()
   })
 
   test("should successfully execute with valid question parameters", async () => {
@@ -42,10 +31,22 @@ describe("tool.question", () => {
       },
     ]
 
-    askSpy.mockResolvedValueOnce([["Red"]])
+    questionSpy.mockResolvedValueOnce([["Red"]])
+
+    const ctx = {
+      sessionID: SessionID.make("ses_test-session"),
+      messageID: MessageID.make("test-message"),
+      callID: "test-call",
+      agent: "test-agent",
+      abort: AbortSignal.any([]),
+      messages: [],
+      metadata: () => {},
+      ask: async () => {},
+      question: async ({ questions }: { questions: any[] }) => questionSpy(questions),
+    }
 
     const result = await tool.execute({ questions }, ctx)
-    expect(askSpy).toHaveBeenCalledTimes(1)
+    expect(questionSpy).toHaveBeenCalledTimes(1)
     expect(result.title).toBe("Asked 1 question")
   })
 
@@ -59,7 +60,19 @@ describe("tool.question", () => {
       },
     ]
 
-    askSpy.mockResolvedValueOnce([["Dog"]])
+    questionSpy.mockResolvedValueOnce([["Dog"]])
+
+    const ctx = {
+      sessionID: SessionID.make("ses_test-session"),
+      messageID: MessageID.make("test-message"),
+      callID: "test-call",
+      agent: "test-agent",
+      abort: AbortSignal.any([]),
+      messages: [],
+      metadata: () => {},
+      ask: async () => {},
+      question: async ({ questions }: { questions: any[] }) => questionSpy(questions),
+    }
 
     const result = await tool.execute({ questions }, ctx)
     expect(result.output).toContain(`"What is your favorite animal?"="Dog"`)
