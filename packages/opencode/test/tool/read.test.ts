@@ -23,6 +23,7 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => [] as any,
 }
 
 const full = (p: string) => (process.platform === "win32" ? Filesystem.normalizePath(p) : p)

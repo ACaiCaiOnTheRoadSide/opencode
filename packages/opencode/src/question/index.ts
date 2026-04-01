@@ -98,10 +98,12 @@ export namespace Question {
       sessionID: SessionID
       questions: Info[]
       tool?: { messageID: MessageID; callID: string }
-    }) => Effect.Effect<Answer[], RejectedError>
+      defer?: boolean
+    }) => Effect.Effect<{ id: QuestionID; promise: Effect.Effect<Answer[], RejectedError> }>
     readonly reply: (input: { requestID: QuestionID; answers: Answer[] }) => Effect.Effect<void>
     readonly reject: (requestID: QuestionID) => Effect.Effect<void>
     readonly list: () => Effect.Effect<Request[]>
+    readonly publish: (requestID: QuestionID) => Effect.Effect<void>
   }
 
   export class Service extends ServiceMap.Service<Service, Interface>()("@opencode/Question") {}
@@ -132,10 +134,11 @@ export namespace Question {
         sessionID: SessionID
         questions: Info[]
         tool?: { messageID: MessageID; callID: string }
+        defer?: boolean
       }) {
         const pending = (yield* InstanceState.get(state)).pending
         const id = QuestionID.ascending()
-        log.info("asking", { id, questions: input.questions.length })
+        log.info("asking", { id, questions: input.questions.length, defer: input.defer })
 
         const deferred = yield* Deferred.make<Answer[], RejectedError>()
         const info: Request = {
@@ -145,14 +148,17 @@ export namespace Question {
           tool: input.tool,
         }
         pending.set(id, { info, deferred })
-        Bus.publish(Event.Asked, info)
+        if (!input.defer) {
+          Bus.publish(Event.Asked, info)
+        }
 
-        return yield* Effect.ensuring(
+        const promise = Effect.ensuring(
           Deferred.await(deferred),
           Effect.sync(() => {
             pending.delete(id)
           }),
         )
+        return { id, promise }
       })
 
       const reply = Effect.fn("Question.reply")(function* (input: { requestID: QuestionID; answers: Answer[] }) {
@@ -193,7 +199,16 @@ export namespace Question {
         return Array.from(pending.values(), (x) => x.info)
       })
 
-      return Service.of({ ask, reply, reject, list })
+      const publish = Effect.fn("Question.publish")(function* (requestID: QuestionID) {
+        const pending = (yield* InstanceState.get(state)).pending
+        const existing = pending.get(requestID)
+        if (existing) {
+          log.info("publishing deferred question", { requestID })
+          Bus.publish(Event.Asked, existing.info)
+        }
+      })
+
+      return Service.of({ ask, reply, reject, list, publish })
     }),
   )
 
@@ -203,8 +218,17 @@ export namespace Question {
     sessionID: SessionID
     questions: Info[]
     tool?: { messageID: MessageID; callID: string }
-  }): Promise<Answer[]> {
-    return runPromise((s) => s.ask(input))
+    defer?: boolean
+  }): Promise<{ id: QuestionID; promise: Promise<Answer[]> }> {
+    const result = await runPromise((s) => s.ask(input))
+    return {
+      id: result.id,
+      promise: runPromise(() => result.promise),
+    }
+  }
+
+  export async function publish(requestID: QuestionID): Promise<void> {
+    return runPromise((s) => s.publish(requestID))
   }
 
   export async function reply(input: { requestID: QuestionID; answers: Answer[] }) {
