@@ -40,6 +40,7 @@ import { SessionProcessor } from "./processor"
 import { TaskTool } from "@/tool/task"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
+import { Question } from "@/question"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
 import { Shell } from "@/shell/shell"
@@ -390,7 +391,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         model: Provider.Model
         session: Session.Info
         tools?: Record<string, boolean>
-        processor: Pick<SessionProcessor.Handle, "message" | "partFromToolCall">
+        processor: Pick<SessionProcessor.Handle, "message" | "partFromToolCall" | "queueQuestion">
         bypassAgentCheck: boolean
         messages: MessageV2.WithParts[]
       }) {
@@ -431,6 +432,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
               }),
             ),
+          question: ({ questions }) =>
+            input.processor.queueQuestion({
+              questions,
+              tool: options.toolCallId
+                ? { messageID: input.processor.message.id, callID: options.toolCallId }
+                : undefined,
+            }).then(({ promise }) => promise),
         })
 
         for (const item of yield* registry.tools(
@@ -642,6 +650,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
                   }),
                 )
+              },
+              question({ questions }) {
+                return Question.ask({
+                  sessionID,
+                  questions,
+                  tool: { messageID: assistantMessage.id, callID: part.callID },
+                  defer: true,
+                }).then(({ promise }) => promise)
               },
             })
             .catch((e) => {
@@ -1124,6 +1140,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                               messages: [],
                               metadata: async () => {},
                               ask: async () => {},
+                              question: async () => [] as Question.Answer[],
                             }),
                           ),
                         ),
@@ -1186,6 +1203,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                           messages: [],
                           metadata: async () => {},
                           ask: async () => {},
+                          question: async () => [] as Question.Answer[],
                         }),
                       ),
                     ),

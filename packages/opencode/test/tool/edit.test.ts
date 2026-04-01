@@ -16,6 +16,7 @@ const ctx = {
   messages: [],
   metadata: () => {},
   ask: async () => {},
+  question: async () => [] as any,
 }
 
 afterEach(async () => {
