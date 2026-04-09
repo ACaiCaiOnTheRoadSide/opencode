@@ -49,6 +49,7 @@ import { LoadAPIKeyError } from "ai"
 import type { AssistantMessage, Event, OpencodeClient, SessionMessageResponse, ToolPart } from "@opencode-ai/sdk/v2"
 import { Question } from "@/question"
 import { applyPatch } from "diff"
+import { toErrorCode } from "./errors"
 
 type ModeOption = { id: string; name: string; description?: string }
 type ModelOption = { modelId: string; name: string }
@@ -723,6 +724,17 @@ export namespace ACP {
             })
           if (!msg || msg.info.role !== "user") return
           await this.processMessage({ info: msg.info, parts: [part] })
+          return
+        }
+
+        case "session.error": {
+          // Errors are handled synchronously in prompt() by checking message.error field
+          // This avoids the timing issue where the event arrives after prompt() returns
+          const props = event.properties
+          log.error("session error event", {
+            sessionID: props.sessionID,
+            error: props.error,
+          })
           return
         }
 
@@ -1691,8 +1703,30 @@ export namespace ACP {
         cachedWriteTokens: msg.tokens.cache?.write || undefined,
       })
 
+      // Check if the returned message has an error and throw if so
+      const checkMessageError = (info: { error?: { name?: string; data?: unknown } }) => {
+        if (!info.error) return
+        const name = info.error.name ?? "UnknownError"
+        const data = info.error.data as { message?: string } | string | undefined
+        const message = typeof data === "string" ? data : data?.message ?? "An error occurred"
+        const code = toErrorCode(name)
+        log.error("prompt error", { sessionID, name, message, code })
+        throw new RequestError(code, message)
+      }
+
+      // Check SDK-level error when data is missing
+      const checkSdkError = (error: unknown) => {
+        if (!error) return
+        const err = error as { name?: string; message?: string; data?: { message?: string } }
+        const name = err.name ?? "UnknownError"
+        const message = err.message ?? err.data?.message ?? "Request failed"
+        const code = toErrorCode(name)
+        log.error("sdk error", { sessionID, name, message, code, error })
+        throw new RequestError(code, message)
+      }
+
       if (!cmd) {
-        const response = await this.sdk.session.prompt({
+        const result = await this.sdk.session.prompt({
           sessionID,
           model: {
             providerID: model.providerID,
@@ -1703,7 +1737,10 @@ export namespace ACP {
           agent,
           directory,
         })
-        const msg = response.data?.info
+        if (result.data?.info) checkMessageError(result.data.info)
+        else if (result.error) checkSdkError(result.error)
+
+        const msg = result.data?.info
 
         await this.drainUpdates()
         await this.reconcileAssistantMessage(sessionID, directory)
@@ -1720,7 +1757,7 @@ export namespace ACP {
         .list({ directory }, { throwOnError: true })
         .then((x) => x.data!.find((c) => c.name === cmd.name))
       if (command) {
-        const response = await this.sdk.session.command({
+        const result = await this.sdk.session.command({
           sessionID,
           command: command.name,
           arguments: cmd.args,
@@ -1728,7 +1765,10 @@ export namespace ACP {
           agent,
           directory,
         })
-        const msg = response.data?.info
+        if (result.data?.info) checkMessageError(result.data.info)
+        else if (result.error) checkSdkError(result.error)
+
+        const msg = result.data?.info
 
         await this.drainUpdates()
         await this.reconcileAssistantMessage(sessionID, directory)
