@@ -150,6 +150,7 @@ export namespace ACP {
     private eventStarted = false
     private bashSnapshots = new Map<string, string>()
     private toolStarts = new Set<string>()
+    private toolCallLastSent = new Map<string, number>()
     private permissionQueues = new Map<string, Promise<void>>()
     private questionQueues = new Map<string, Promise<void>>()
     private promptCompleters = new Map<string, { resolve: () => void; reject: (err: any) => void }>()
@@ -570,26 +571,13 @@ export namespace ACP {
                 return
 
               case "running":
+                if (this.shouldThrottleToolUpdate(part.callID)) return
                 const output = this.bashOutput(part)
                 const content: ToolCallContent[] = []
                 if (output) {
                   const hash = Hash.fast(output)
                   if (part.tool === "bash") {
-                    if (this.bashSnapshots.get(part.callID) === hash) {
-                      await this.sendUpdate({
-                          sessionId,
-                          update: {
-                            sessionUpdate: "tool_call_update",
-                            toolCallId: part.callID,
-                            status: "in_progress",
-                            kind: toToolKind(part.tool),
-                            title: part.tool,
-                            locations: toLocations(part.tool, part.state.input),
-                            rawInput: part.state.input,
-                          },
-                        })
-                      return
-                    }
+                    if (this.bashSnapshots.get(part.callID) === hash) return
                     this.bashSnapshots.set(part.callID, hash)
                   }
                   content.push({
@@ -616,6 +604,7 @@ export namespace ACP {
                 return
 
               case "completed": {
+                this.cleanupToolThrottle(part.callID)
                 this.toolStarts.delete(part.callID)
                 this.bashSnapshots.delete(part.callID)
                 const kind = toToolKind(part.tool)
@@ -689,6 +678,7 @@ export namespace ACP {
                 return
               }
               case "error":
+                this.cleanupToolThrottle(part.callID)
                 this.toolStarts.delete(part.callID)
                 this.bashSnapshots.delete(part.callID)
                 await this.sendUpdate({
@@ -1161,6 +1151,7 @@ export namespace ACP {
                 })
               break
             case "completed":
+              this.cleanupToolThrottle(part.callID)
               this.toolStarts.delete(part.callID)
               this.bashSnapshots.delete(part.callID)
               const kind = toToolKind(part.tool)
@@ -1233,6 +1224,7 @@ export namespace ACP {
                 })
               break
             case "error":
+              this.cleanupToolThrottle(part.callID)
               this.toolStarts.delete(part.callID)
               this.bashSnapshots.delete(part.callID)
               await this.sendUpdate({
@@ -1362,6 +1354,22 @@ export namespace ACP {
           }
         }
       }
+    }
+
+    private static readonly TOOL_UPDATE_THROTTLE_MS = 1000
+
+    private shouldThrottleToolUpdate(callID: string): boolean {
+      const now = Date.now()
+      const lastSent = this.toolCallLastSent.get(callID)
+      if (lastSent !== undefined && now - lastSent < Agent.TOOL_UPDATE_THROTTLE_MS) {
+        return true
+      }
+      this.toolCallLastSent.set(callID, now)
+      return false
+    }
+
+    private cleanupToolThrottle(callID: string): void {
+      this.toolCallLastSent.delete(callID)
     }
 
     private bashOutput(part: ToolPart) {
