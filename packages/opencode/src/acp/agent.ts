@@ -114,15 +114,17 @@ export namespace ACP {
     const used = msg.tokens.input + (msg.tokens.cache?.read ?? 0)
     const totalCost = assistantMessages.reduce((sum, m) => sum + m.info.cost, 0)
 
-    await agent.sendSessionUpdate({
-        sessionId: sessionID,
-        update: {
-          sessionUpdate: "usage_update",
-          used,
-          size,
-          cost: { amount: totalCost, currency: "USD" },
-        },
-      })
+    const update = {
+      sessionId: sessionID,
+      update: {
+        sessionUpdate: "usage_update" as const,
+        used,
+        size,
+        cost: { amount: totalCost, currency: "USD" },
+      },
+    }
+    log.info("sending final usage_update to acp client", update)
+    await agent.sendSessionUpdate(update)
   }
 
   export async function init({ sdk: _sdk }: { sdk: OpencodeClient }) {
@@ -159,6 +161,9 @@ export namespace ACP {
       { optionId: "always", kind: "allow_always", name: "Always allow" },
       { optionId: "reject", kind: "reject_once", name: "Reject" },
     ]
+
+    // Dedup step-finish events to avoid sending duplicate usage_updates.
+    private sentStepFinishParts = new Set<string>()
 
     // Promise chain to serialize all sessionUpdate calls, ensuring ordering.
     private sendChain: Promise<void> = Promise.resolve()
@@ -707,6 +712,54 @@ export namespace ACP {
                   })
                 return
             }
+          }
+          if (part.type === "step-finish") {
+            // Only send intermediate steps; final step is handled by sendUsageUpdate
+            if (part.reason !== "tool-calls") return
+            // Dedup: skip if already sent for this part
+            if (this.sentStepFinishParts.has(part.id)) return
+            this.sentStepFinishParts.add(part.id)
+
+            const msg = await this.sdk.session
+              .message(
+                { sessionID: part.sessionID, messageID: part.messageID, directory: session.cwd },
+                { throwOnError: true },
+              )
+              .then((x) => x.data)
+              .catch((err) => {
+                log.error("failed to fetch message for step-finish usage", { error: err })
+                return undefined
+              })
+            if (!msg || msg.info.role !== "assistant") return
+            const info = msg.info as AssistantMessage
+            if (!info.providerID || !info.modelID) return
+
+            const size =
+              (await getContextLimit(
+                this.sdk,
+                ProviderID.make(info.providerID),
+                ModelID.make(info.modelID),
+                session.cwd,
+              )) ?? 0
+
+            const used = part.tokens.input + part.tokens.cache.read
+            const update = {
+              sessionId,
+              update: {
+                sessionUpdate: "usage_update" as const,
+                used,
+                size,
+                cost: { amount: part.cost, currency: "USD" },
+              },
+            }
+            log.info("sending step-finish usage_update to acp client", {
+              partId: part.id,
+              messageId: part.messageID,
+              reason: part.reason,
+              ...update,
+            })
+            await this.sendUpdate(update)
+            return
           }
           if (part.type !== "text" && part.type !== "file") return
           const msg = await this.sdk.session
@@ -1617,9 +1670,10 @@ export namespace ACP {
     }
 
     async prompt(params: PromptRequest) {
-      // Clear stale reconciliation state from previous prompt.
+      // Clear stale state from previous prompt.
       this.reconciledParts.clear()
       this.sentDeltaChars.clear()
+      this.sentStepFinishParts.clear()
 
       const sessionID = params.sessionId
       const session = this.sessionManager.get(sessionID)
