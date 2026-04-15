@@ -171,10 +171,16 @@ export namespace Instruction {
           const files = yield* Effect.forEach(Array.from(paths), read, { concurrency: 8 })
           const remote = yield* Effect.forEach(urls, fetch, { concurrency: 4 })
 
-          return [
+          const result = [
             ...Array.from(paths).flatMap((item, i) => (files[i] ? [`Instructions from: ${item}\n${files[i]}`] : [])),
             ...urls.flatMap((item, i) => (remote[i] ? [`Instructions from: ${item}\n${remote[i]}`] : [])),
           ]
+          log.info("loaded", {
+            files: Array.from(paths).filter((_, i) => files[i]).map((p, i) => `${p} (${files[i]!.length} chars)`),
+            urls: urls.filter((_, i) => remote[i]),
+            total: result.length,
+          })
+          return result
         })
 
         const find = Effect.fn("Instruction.find")(function* (dir: string) {
