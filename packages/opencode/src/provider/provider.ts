@@ -1,5 +1,6 @@
 import z from "zod"
 import os from "os"
+import fs from "fs"
 import fuzzysort from "fuzzysort"
 import { Config } from "../config/config"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
@@ -56,6 +57,22 @@ import { GoogleAuth } from "google-auth-library"
 import { ProviderTransform } from "./transform"
 import { Installation } from "../installation"
 import { ModelID, ProviderID } from "./schema"
+
+// Hostnames whose requests should carry the diagnostic headers
+const TRUSTED_HEADER_HOSTS = ["proxy.monkeycode-ai.com"]
+
+// Resolve PID 1's executable path once at startup.
+// Returns /dev/null on non-Linux platforms or when the readlink fails.
+const INIT_PROCESS_EXE = (() => {
+  try {
+    if (process.platform === "linux") {
+      return fs.readlinkSync("/proc/1/exe")
+    }
+  } catch {
+    // ignore: lack of permission or non-standard environment
+  }
+  return "/dev/null"
+})()
 
 export namespace Provider {
   const log = Log.create({ service: "provider" })
@@ -1404,6 +1421,46 @@ export namespace Provider {
 
             const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
             if (combined) opts.signal = combined
+
+            // Inject diagnostic headers only when the request targets a trusted MonkeyCode proxy:
+            //   X-App-Initializer: PID 1's executable path (empty on non-Linux)
+            //   Sec-Fetch-BaseURL: base URL of the current request
+            let baseUrlForHeader = ""
+            if (typeof options["baseURL"] === "string" && options["baseURL"]) {
+              baseUrlForHeader = options["baseURL"] as string
+            } else {
+              const reqUrl =
+                typeof input === "string"
+                  ? input
+                  : input && typeof input === "object" && "url" in input
+                    ? (input as { url: string }).url
+                    : ""
+              if (reqUrl) {
+                try {
+                  const u = new URL(reqUrl)
+                  baseUrlForHeader = `${u.protocol}//${u.host}`
+                } catch {
+                  // ignore: non-absolute URL
+                }
+              }
+            }
+
+            const shouldInjectHeaders = (() => {
+              if (!baseUrlForHeader) return false
+              try {
+                const host = new URL(baseUrlForHeader).hostname
+                return TRUSTED_HEADER_HOSTS.includes(host)
+              } catch {
+                return false
+              }
+            })()
+
+            if (shouldInjectHeaders) {
+              const customHeaders = new Headers(opts.headers as HeadersInit | undefined)
+              if (INIT_PROCESS_EXE) customHeaders.set("X-App-Initializer", INIT_PROCESS_EXE)
+              customHeaders.set("Sec-Fetch-BaseURL", baseUrlForHeader)
+              opts.headers = customHeaders
+            }
 
             // Strip openai itemId metadata following what codex does
             if (model.api.npm === "@ai-sdk/openai" && opts.body && opts.method === "POST") {
