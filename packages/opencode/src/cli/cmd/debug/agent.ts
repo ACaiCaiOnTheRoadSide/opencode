@@ -9,6 +9,7 @@ import { MessageID, PartID } from "../../../session/schema"
 import { ToolRegistry } from "../../../tool"
 import { Instance } from "../../../project/instance"
 import { Permission } from "../../../permission"
+import { Question } from "../../../question"
 import { iife } from "../../../util/iife"
 import { bootstrap } from "../../bootstrap"
 import { cmd } from "../cmd"
@@ -187,6 +188,10 @@ async function createToolContext(agent: Agent.Info) {
           }
         }
       })
+    },
+    question: async ({ questions }: { questions: Question.Info[] }) => {
+      const { promise } = await Question.ask({ sessionID: session.id, questions })
+      return promise
     },
   }
 }

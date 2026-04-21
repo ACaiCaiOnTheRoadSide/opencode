@@ -213,6 +213,7 @@ describe("tool.task", () => {
             messages: [],
             metadata: () => Effect.void,
             ask: () => Effect.void,
+            question: async () => [] as any,
           },
         )
 
@@ -254,6 +255,7 @@ describe("tool.task", () => {
                 Effect.sync(() => {
                   calls.push(input)
                 }),
+              question: async () => [] as any,
             },
           )
 
@@ -300,6 +302,7 @@ describe("tool.task", () => {
             messages: [],
             metadata: () => Effect.void,
             ask: () => Effect.void,
+            question: async () => [] as any,
           },
         )
 
@@ -339,6 +342,7 @@ describe("tool.task", () => {
               messages: [],
               metadata: () => Effect.void,
               ask: () => Effect.void,
+              question: async () => [] as any,
             },
           )
 

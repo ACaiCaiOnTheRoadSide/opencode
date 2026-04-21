@@ -6,8 +6,10 @@ import { tmpdir } from "../fixture/fixture"
 import { SessionID } from "../../src/session/schema"
 import { AppRuntime } from "../../src/effect/app-runtime"
 
-const ask = (input: { sessionID: SessionID; questions: ReadonlyArray<Question.Info>; tool?: Question.Tool }) =>
-  AppRuntime.runPromise(Question.Service.use((svc) => svc.ask(input)))
+const ask = async (input: { sessionID: SessionID; questions: ReadonlyArray<Question.Info>; tool?: Question.Tool }) => {
+  const { promise } = await AppRuntime.runPromise(Question.Service.use((svc) => svc.ask(input)))
+  return AppRuntime.runPromise(promise)
+}
 
 const list = () => AppRuntime.runPromise(Question.Service.use((svc) => svc.list()))
 
