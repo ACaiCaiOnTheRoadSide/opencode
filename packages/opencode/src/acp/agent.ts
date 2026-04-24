@@ -569,6 +569,14 @@ export class Agent implements ACPAgent {
         const sessionId = session.id
 
         if (part.type === "tool") {
+          // Skip re-updates of already-completed tool calls (e.g., from compaction prune).
+          // Once a tool call completes, its callID is removed from toolStarts.
+          // If a subsequent updatePart (like compaction adding a timestamp) fires another
+          // PartUpdated event, we must not re-send tool_call/tool_call_update.
+          if (!this.toolStarts.has(part.callID) && (part.state.status === "completed" || part.state.status === "error")) {
+            return
+          }
+
           await this.toolStart(sessionId, part)
 
           switch (part.state.status) {
