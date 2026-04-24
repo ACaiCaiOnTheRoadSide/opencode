@@ -180,6 +180,10 @@ export class Agent implements ACPAgent {
   private sendUpdate(
     params: Parameters<AgentSideConnection["sessionUpdate"]>[0],
   ): Promise<void> {
+    const update = params.update as Record<string, unknown>
+    if (update.sessionUpdate !== "usage_update") {
+      log.info("sendUpdate to ACP client", { sessionUpdate: update.sessionUpdate, toolCallId: update.toolCallId, status: update.status })
+    }
     const next = this.sendChain.then(() =>
       this.connection.sessionUpdate(params).catch((error) => {
         log.error("failed to send session update to ACP", { error })
@@ -574,6 +578,7 @@ export class Agent implements ACPAgent {
           // If a subsequent updatePart (like compaction adding a timestamp) fires another
           // PartUpdated event, we must not re-send tool_call/tool_call_update.
           if (!this.toolStarts.has(part.callID) && (part.state.status === "completed" || part.state.status === "error")) {
+            log.info("guard: skipping re-send of completed tool call", { callID: part.callID, tool: part.tool, status: part.state.status })
             return
           }
 
