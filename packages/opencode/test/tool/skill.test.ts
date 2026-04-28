@@ -12,7 +12,7 @@ import { provideTmpdirInstance } from "../fixture/fixture"
 import { SessionID, MessageID } from "../../src/session/schema"
 import { testEffect } from "../lib/effect"
 
-const baseCtx: Omit<Tool.Context, "ask"> = {
+const baseCtx: Omit<Tool.Context, "ask" | "question"> = {
   sessionID: SessionID.make("ses_test"),
   messageID: MessageID.make(""),
   callID: "",
@@ -76,6 +76,7 @@ Use this skill.
               Effect.sync(() => {
                 requests.push(req)
               }),
+            question: async () => [] as any,
           }
 
           const result = yield* tool.execute({ name: "tool-skill" }, ctx)

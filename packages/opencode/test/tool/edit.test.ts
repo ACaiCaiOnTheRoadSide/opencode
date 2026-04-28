@@ -23,6 +23,7 @@ const ctx = {
   messages: [],
   metadata: () => Effect.void,
   ask: () => Effect.void,
+  question: async () => [] as any,
 }
 
 afterEach(async () => {

@@ -40,6 +40,7 @@ const ctx = {
   messages: [],
   metadata: () => Effect.void,
   ask: () => Effect.void,
+  question: async () => [] as any,
 }
 
 Shell.acceptable.reset()

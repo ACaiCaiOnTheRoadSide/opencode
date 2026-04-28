@@ -3,6 +3,7 @@ import path from "path"
 import * as fs from "fs/promises"
 import { Effect, ManagedRuntime, Layer } from "effect"
 import { ApplyPatchTool } from "../../src/tool/apply_patch"
+import { Tool } from "../../src/tool"
 import { Instance } from "../../src/project/instance"
 import { LSP } from "../../src/lsp"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
@@ -55,6 +56,7 @@ type AskInput = {
 
 type ToolCtx = typeof baseCtx & {
   ask: (input: AskInput) => Effect.Effect<void>
+  question: Tool.Context["question"]
 }
 
 const execute = async (params: { patchText: string }, ctx: ToolCtx) => {
@@ -71,6 +73,7 @@ const makeCtx = () => {
       Effect.sync(() => {
         calls.push(input)
       }),
+    question: async () => [] as any,
   }
 
   return { ctx, calls }

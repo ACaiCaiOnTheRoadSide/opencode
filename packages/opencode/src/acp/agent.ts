@@ -49,8 +49,10 @@ import { Todo } from "@/session/todo"
 import { Result, Schema } from "effect"
 import { LoadAPIKeyError } from "ai"
 import type { AssistantMessage, Event, OpencodeClient, SessionMessageResponse, ToolPart } from "@opencode-ai/sdk/v2"
+import { Question } from "@/question"
 import { applyPatch } from "diff"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { toErrorCode } from "./errors"
 
 type ModeOption = { id: string; name: string; description?: string }
 type ModelOption = { modelId: string; name: string }
@@ -80,7 +82,7 @@ async function getContextLimit(
 }
 
 async function sendUsageUpdate(
-  connection: AgentSideConnection,
+  agent: Agent,
   sdk: OpencodeClient,
   sessionID: string,
   directory: string,
@@ -114,26 +116,34 @@ async function sendUsageUpdate(
   const used = msg.tokens.input + (msg.tokens.cache?.read ?? 0)
   const totalCost = assistantMessages.reduce((sum, m) => sum + m.info.cost, 0)
 
-  await connection
-    .sessionUpdate({
-      sessionId: sessionID,
-      update: {
-        sessionUpdate: "usage_update",
-        used,
-        size,
-        cost: { amount: totalCost, currency: "USD" },
-      },
-    })
-    .catch((error) => {
-      log.error("failed to send usage update", { error })
-    })
+  const update = {
+    sessionId: sessionID,
+    update: {
+      sessionUpdate: "usage_update" as const,
+      used,
+      size,
+      cost: { amount: totalCost, currency: "USD" },
+    },
+  }
+  log.info("sending final usage_update to acp client", update)
+  await agent.sendSessionUpdate(update)
 }
+
+const agents = new Set<Agent>()
 
 export async function init({ sdk: _sdk }: { sdk: OpencodeClient }) {
   return {
     create: (connection: AgentSideConnection, fullConfig: ACPConfig) => {
-      return new Agent(connection, fullConfig)
+      const agent = new Agent(connection, fullConfig)
+      agents.add(agent)
+      return agent
     },
+  }
+}
+
+export function getAgentForSession(sessionID: string): Agent | undefined {
+  for (const agent of agents) {
+    if (agent.hasSession(sessionID)) return agent
   }
 }
 
@@ -146,12 +156,108 @@ export class Agent implements ACPAgent {
   private eventStarted = false
   private bashSnapshots = new Map<string, string>()
   private toolStarts = new Set<string>()
+  private toolCallLastSent = new Map<string, number>()
   private permissionQueues = new Map<string, Promise<void>>()
+  private questionQueues = new Map<string, Promise<void>>()
   private permissionOptions: PermissionOption[] = [
     { optionId: "once", kind: "allow_once", name: "Allow once" },
     { optionId: "always", kind: "allow_always", name: "Always allow" },
     { optionId: "reject", kind: "reject_once", name: "Reject" },
   ]
+
+  private promptCompleters = new Map<string, { resolve: () => void; reject: (err: any) => void }>()
+
+  // Dedup step-finish events to avoid sending duplicate usage_updates.
+  private sentStepFinishParts = new Set<string>()
+
+  // Promise chain to serialize all sessionUpdate calls, ensuring ordering.
+  private sendChain: Promise<void> = Promise.resolve()
+
+  // Track characters sent per partID via delta events, for post-prompt reconciliation.
+  private sentDeltaChars = new Map<string, number>()
+  // Parts that have been reconciled — delta handler must skip these to avoid duplicates.
+  private reconciledParts = new Set<string>()
+
+  private sendSeq = 0
+  private sendUpdate(
+    params: Parameters<AgentSideConnection["sessionUpdate"]>[0],
+  ): Promise<void> {
+    const update = params.update as Record<string, unknown>
+    if (update.sessionUpdate !== "usage_update") {
+      const seq = ++this.sendSeq
+      log.info("acp_send", { seq, type: update.sessionUpdate, toolCallId: update.toolCallId, status: update.status })
+    }
+    const next = this.sendChain.then(() =>
+      this.connection.sessionUpdate(params).catch((error) => {
+        log.error("failed to send session update to ACP", { error })
+      }),
+    )
+    this.sendChain = next.catch(() => {})
+    return next
+  }
+
+  private drainUpdates(): Promise<void> {
+    return this.sendChain
+  }
+
+  private waitForIdle(sessionID: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.promptCompleters.set(sessionID, { resolve, reject })
+    })
+  }
+
+  /**
+   * After prompt() returns, fetch the complete assistant message and send any
+   * text/reasoning content that was not already delivered via delta events.
+   * This handles the race where SSE events haven't arrived before end_turn.
+   */
+  private async reconcileAssistantMessage(sessionId: string, directory: string): Promise<void> {
+    const messages = await this.sdk.session
+      .messages({ sessionID: sessionId, directory }, { throwOnError: true })
+      .then((x) => x.data)
+      .catch((error) => {
+        log.error("failed to fetch messages for reconciliation", { error })
+        return undefined
+      })
+    if (!messages) return
+
+    const lastAssistant = messages.findLast((m) => m.info.role === "assistant")
+    if (!lastAssistant) return
+
+    for (const part of lastAssistant.parts) {
+      if (part.type === "text" && part.text) {
+        // Mark reconciled BEFORE reading sentDeltaChars, so any delta events
+        // arriving during the await below will be skipped.
+        this.reconciledParts.add(part.id)
+        const sent = this.sentDeltaChars.get(part.id) ?? 0
+        this.sentDeltaChars.delete(part.id)
+        if (sent < part.text.length) {
+          const remaining = part.text.substring(sent)
+          await this.sendUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: remaining },
+            },
+          })
+        }
+      } else if (part.type === "reasoning" && part.text) {
+        this.reconciledParts.add(part.id)
+        const sent = this.sentDeltaChars.get(part.id) ?? 0
+        this.sentDeltaChars.delete(part.id)
+        if (sent < part.text.length) {
+          const remaining = part.text.substring(sent)
+          await this.sendUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: remaining },
+            },
+          })
+        }
+      }
+    }
+  }
 
   constructor(connection: AgentSideConnection, config: ACPConfig) {
     this.connection = connection
@@ -270,6 +376,197 @@ export class Agent implements ACPAgent {
         return
       }
 
+      case "question.asked": {
+        const question = event.properties
+        const session = this.sessionManager.tryGet(question.sessionID)
+        if (!session) return
+
+        const prev = this.questionQueues.get(question.sessionID) ?? Promise.resolve()
+        const next = prev
+          .then(async () => {
+            const directory = session.cwd
+
+            // Build flattened options for all questions: q{questionIndex}_opt{optionIndex}
+            const options: PermissionOption[] = []
+            for (let qIdx = 0; qIdx < question.questions.length; qIdx++) {
+              const q = question.questions[qIdx]
+              for (let optIdx = 0; optIdx < q.options.length; optIdx++) {
+                options.push({
+                  optionId: `q${qIdx}_opt${optIdx}`,
+                  kind: "allow_once" as const,
+                  name: q.options[optIdx].label,
+                })
+              }
+            }
+
+            // Build title from first question (or combine headers)
+            const firstQ = question.questions[0]
+            const title = firstQ.header ?? firstQ.question
+
+            // Build rawInput with questions array
+            const rawInput = {
+              questions: question.questions.map((q: Question.Info) => ({
+                question: q.question,
+                header: q.header,
+                options: q.options,
+                multiSelect: q.multiple ?? false,
+              })),
+            }
+
+            // Build _meta with full questions array
+            const metaQuestions = question.questions.map((q: Question.Info) => ({
+              question: q.question,
+              header: q.header,
+              options: q.options,
+              multiSelect: q.multiple ?? false,
+            }))
+
+            const res = await this.connection
+              .requestPermission({
+                sessionId: question.sessionID,
+                toolCall: {
+                  toolCallId: question.tool?.callID ?? question.id,
+                  title,
+                  rawInput,
+                },
+                options,
+                _meta: {
+                  askUserQuestion: {
+                    questions: metaQuestions,
+                  },
+                },
+              })
+              .catch(async (error) => {
+                log.error("failed to request permission for question from ACP", {
+                  error,
+                  questionID: question.id,
+                  sessionID: question.sessionID,
+                })
+                await this.sdk.question.reject({
+                  requestID: question.id,
+                  directory,
+                })
+                return undefined
+              })
+
+            if (!res) {
+              await this.sdk.question.reject({
+                requestID: question.id,
+                directory,
+              })
+              return
+            }
+
+            if (res.outcome.outcome == "cancelled") {
+              await this.sdk.question.reject({
+                requestID: question.id,
+                directory,
+              })
+
+              // Send tool_call_update to client
+              await this.sendUpdate({
+                sessionId: question.sessionID,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: question.tool?.callID ?? question.id,
+                  status: "failed",
+                  content: [
+                    {
+                      type: "content",
+                      content: {
+                        type: "text",
+                        text: "```\nTool permission request failed: Error: Question cancelled\n```",
+                      },
+                    },
+                  ],
+                  _meta: {
+                    opencode: {
+                      toolName: "AskUserQuestion",
+                    },
+                  },
+                },
+              })
+              return
+            }
+
+            if (res.outcome.outcome !== "selected") {
+              await this.sdk.question.reject({
+                requestID: question.id,
+                directory,
+              })
+              return
+            }
+
+            // Parse response to build answers array
+            const answers: string[][] = []
+
+            // Check for _meta.answers format
+            const metaAnswers = (res._meta as Record<string, unknown> | undefined)?.answers as
+              | Record<string, string[]>
+              | undefined
+            if (metaAnswers && typeof metaAnswers === "object") {
+              for (const questionItem of question.questions) {
+                const key = questionItem.header
+                  ? `${questionItem.header}: ${questionItem.question}`
+                  : questionItem.question
+                const answer = metaAnswers[key] ?? metaAnswers[questionItem.question] ?? []
+                answers.push(Array.isArray(answer) ? answer : [answer])
+              }
+            } else {
+              // Parse optionId(s) in format: q{qIdx}_opt{optIdx} or q{qIdx}_other
+              const optionId = res.outcome.optionId
+
+              for (let i = 0; i < question.questions.length; i++) {
+                answers.push([])
+              }
+
+              const selectedIds = optionId.split(",").map((s: string) => s.trim())
+              for (const selId of selectedIds) {
+                const match = selId.match(/^q(\d+)_(opt(\d+)|other(?::(.*))?)?$/)
+                if (match) {
+                  const qIdx = parseInt(match[1], 10)
+                  if (qIdx < question.questions.length) {
+                    if (match[2]?.startsWith("opt")) {
+                      const optIdx = parseInt(match[3], 10)
+                      const q = question.questions[qIdx]
+                      if (optIdx < q.options.length) {
+                        answers[qIdx].push(q.options[optIdx].label)
+                      }
+                    } else if (match[2]?.startsWith("other")) {
+                      const customText = match[4] ?? ""
+                      answers[qIdx].push(customText)
+                    }
+                  }
+                }
+              }
+            }
+
+            // Send all answers at once
+            await this.sdk.question
+              .reply(
+                {
+                  requestID: question.id,
+                  answers,
+                  directory,
+                },
+                { throwOnError: true },
+              )
+              .catch((error) => {
+                log.error("failed to reply to question", { error, questionID: question.id })
+              })
+          })
+          .catch((error) => {
+            log.error("failed to handle question", { error, questionID: question.id })
+          })
+          .finally(() => {
+            if (this.questionQueues.get(question.sessionID) === next) {
+              this.questionQueues.delete(question.sessionID)
+            }
+          })
+        this.questionQueues.set(question.sessionID, next)
+        return
+      }
+
       case "message.part.updated": {
         log.info("message part updated", { event: event.properties })
         const props = event.properties
@@ -279,6 +576,14 @@ export class Agent implements ACPAgent {
         const sessionId = session.id
 
         if (part.type === "tool") {
+          const known = this.toolStarts.has(part.callID)
+          const time = "time" in part.state ? part.state.time : undefined
+          log.info("acp_tool", { id: part.callID, s: part.state.status, known, msgId: part.messageID, compacted: !!(time as any)?.compacted })
+          // Skip re-updates of already-completed tool calls (e.g., from compaction prune).
+          if (!known && (part.state.status === "completed" || part.state.status === "error")) {
+            return
+          }
+
           await this.toolStart(sessionId, part)
 
           switch (part.state.status) {
@@ -287,30 +592,13 @@ export class Agent implements ACPAgent {
               return
 
             case "running":
+              if (this.shouldThrottleToolUpdate(part.callID)) return
               const output = this.bashOutput(part)
               const content: ToolCallContent[] = []
               if (output) {
                 const hash = Hash.fast(output)
                 if (part.tool === "bash") {
-                  if (this.bashSnapshots.get(part.callID) === hash) {
-                    await this.connection
-                      .sessionUpdate({
-                        sessionId,
-                        update: {
-                          sessionUpdate: "tool_call_update",
-                          toolCallId: part.callID,
-                          status: "in_progress",
-                          kind: toToolKind(part.tool),
-                          title: part.tool,
-                          locations: toLocations(part.tool, part.state.input),
-                          rawInput: part.state.input,
-                        },
-                      })
-                      .catch((error) => {
-                        log.error("failed to send tool in_progress to ACP", { error })
-                      })
-                    return
-                  }
+                  if (this.bashSnapshots.get(part.callID) === hash) return
                   this.bashSnapshots.set(part.callID, hash)
                 }
                 content.push({
@@ -321,8 +609,7 @@ export class Agent implements ACPAgent {
                   },
                 })
               }
-              await this.connection
-                .sessionUpdate({
+              await this.sendUpdate({
                   sessionId,
                   update: {
                     sessionUpdate: "tool_call_update",
@@ -335,12 +622,10 @@ export class Agent implements ACPAgent {
                     ...(content.length > 0 && { content }),
                   },
                 })
-                .catch((error) => {
-                  log.error("failed to send tool in_progress to ACP", { error })
-                })
               return
 
             case "completed": {
+              this.cleanupToolThrottle(part.callID)
               this.toolStarts.delete(part.callID)
               this.bashSnapshots.delete(part.callID)
               const kind = toToolKind(part.tool)
@@ -375,8 +660,7 @@ export class Agent implements ACPAgent {
               if (part.tool === "todowrite") {
                 const parsedTodos = decodeTodos(part.state.output)
                 if (Result.isSuccess(parsedTodos)) {
-                  await this.connection
-                    .sessionUpdate({
+                  await this.sendUpdate({
                       sessionId,
                       update: {
                         sessionUpdate: "plan",
@@ -391,16 +675,12 @@ export class Agent implements ACPAgent {
                         }),
                       },
                     })
-                    .catch((error) => {
-                      log.error("failed to send session update for todo", { error })
-                    })
                 } else {
                   log.error("failed to parse todo output", { error: parsedTodos.failure })
                 }
               }
 
-              await this.connection
-                .sessionUpdate({
+              await this.sendUpdate({
                   sessionId,
                   update: {
                     sessionUpdate: "tool_call_update",
@@ -416,16 +696,13 @@ export class Agent implements ACPAgent {
                     },
                   },
                 })
-                .catch((error) => {
-                  log.error("failed to send tool completed to ACP", { error })
-                })
               return
             }
             case "error":
+              this.cleanupToolThrottle(part.callID)
               this.toolStarts.delete(part.callID)
               this.bashSnapshots.delete(part.callID)
-              await this.connection
-                .sessionUpdate({
+              await this.sendUpdate({
                   sessionId,
                   update: {
                     sessionUpdate: "tool_call_update",
@@ -449,11 +726,57 @@ export class Agent implements ACPAgent {
                     },
                   },
                 })
-                .catch((error) => {
-                  log.error("failed to send tool error to ACP", { error })
-                })
               return
           }
+        }
+
+        if (part.type === "step-finish") {
+          // Only send intermediate steps; final step is handled by sendUsageUpdate
+          if (part.reason !== "tool-calls") return
+          // Dedup: skip if already sent for this part
+          if (this.sentStepFinishParts.has(part.id)) return
+          this.sentStepFinishParts.add(part.id)
+
+          const msg = await this.sdk.session
+            .message(
+              { sessionID: part.sessionID, messageID: part.messageID, directory: session.cwd },
+              { throwOnError: true },
+            )
+            .then((x) => x.data)
+            .catch((err) => {
+              log.error("failed to fetch message for step-finish usage", { error: err })
+              return undefined
+            })
+          if (!msg || msg.info.role !== "assistant") return
+          const info = msg.info as AssistantMessage
+          if (!info.providerID || !info.modelID) return
+
+          const size =
+            (await getContextLimit(
+              this.sdk,
+              ProviderID.make(info.providerID),
+              ModelID.make(info.modelID),
+              session.cwd,
+            )) ?? 0
+
+          const used = part.tokens.input + part.tokens.cache.read
+          const update = {
+            sessionId,
+            update: {
+              sessionUpdate: "usage_update" as const,
+              used,
+              size,
+              cost: { amount: part.cost, currency: "USD" },
+            },
+          }
+          log.info("sending step-finish usage_update to acp client", {
+            partId: part.id,
+            messageId: part.messageID,
+            reason: part.reason,
+            ...update,
+          })
+          await this.sendUpdate(update)
+          return
         }
 
         // ACP clients already know the prompt they just submitted, so replaying
@@ -490,9 +813,12 @@ export class Agent implements ACPAgent {
         const part = message.parts.find((p) => p.id === props.partID)
         if (!part) return
 
+        // Skip deltas for parts already reconciled after prompt() returned.
+        if (this.reconciledParts.has(props.partID)) return
+
         if (part.type === "text" && props.field === "text" && part.ignored !== true) {
-          await this.connection
-            .sessionUpdate({
+          this.sentDeltaChars.set(props.partID, (this.sentDeltaChars.get(props.partID) ?? 0) + props.delta.length)
+          await this.sendUpdate({
               sessionId,
               update: {
                 sessionUpdate: "agent_message_chunk",
@@ -503,15 +829,12 @@ export class Agent implements ACPAgent {
                 },
               },
             })
-            .catch((error) => {
-              log.error("failed to send text delta to ACP", { error })
-            })
           return
         }
 
         if (part.type === "reasoning" && props.field === "text") {
-          await this.connection
-            .sessionUpdate({
+          this.sentDeltaChars.set(props.partID, (this.sentDeltaChars.get(props.partID) ?? 0) + props.delta.length)
+          await this.sendUpdate({
               sessionId,
               update: {
                 sessionUpdate: "agent_thought_chunk",
@@ -522,10 +845,35 @@ export class Agent implements ACPAgent {
                 },
               },
             })
-            .catch((error) => {
-              log.error("failed to send reasoning delta to ACP", { error })
-            })
         }
+        return
+      }
+
+      case "session.status": {
+        const { sessionID, status } = event.properties
+        if (status.type === "idle") {
+          const completer = this.promptCompleters.get(sessionID)
+          if (completer) {
+            this.promptCompleters.delete(sessionID)
+            completer.resolve()
+          }
+        }
+        return
+      }
+
+      case "session.error": {
+        const props = event.properties
+        if (props.sessionID) {
+          const completer = this.promptCompleters.get(props.sessionID)
+          if (completer) {
+            this.promptCompleters.delete(props.sessionID)
+            completer.reject(props.error)
+          }
+        }
+        log.error("session error event", {
+          sessionID: props.sessionID,
+          error: props.error,
+        })
         return
       }
     }
@@ -672,7 +1020,7 @@ export class Agent implements ACPAgent {
         await this.processMessage(msg)
       }
 
-      await sendUsageUpdate(this.connection, this.sdk, sessionId, directory)
+      await sendUsageUpdate(this, this.sdk, sessionId, directory)
 
       return result
     } catch (e) {
@@ -782,7 +1130,7 @@ export class Agent implements ACPAgent {
         await this.processMessage(msg)
       }
 
-      await sendUsageUpdate(this.connection, this.sdk, sessionId, directory)
+      await sendUsageUpdate(this, this.sdk, sessionId, directory)
 
       return mode
     } catch (e) {
@@ -813,7 +1161,7 @@ export class Agent implements ACPAgent {
         sessionId,
       })
 
-      await sendUsageUpdate(this.connection, this.sdk, sessionId, directory)
+      await sendUsageUpdate(this, this.sdk, sessionId, directory)
 
       return result
     } catch (e) {
@@ -851,8 +1199,7 @@ export class Agent implements ACPAgent {
                 },
               })
             }
-            await this.connection
-              .sessionUpdate({
+            await this.sendUpdate({
                 sessionId,
                 update: {
                   sessionUpdate: "tool_call_update",
@@ -865,11 +1212,9 @@ export class Agent implements ACPAgent {
                   ...(runningContent.length > 0 && { content: runningContent }),
                 },
               })
-              .catch((err) => {
-                log.error("failed to send tool in_progress to ACP", { error: err })
-              })
             break
           case "completed":
+            this.cleanupToolThrottle(part.callID)
             this.toolStarts.delete(part.callID)
             this.bashSnapshots.delete(part.callID)
             const kind = toToolKind(part.tool)
@@ -904,32 +1249,27 @@ export class Agent implements ACPAgent {
             if (part.tool === "todowrite") {
               const parsedTodos = decodeTodos(part.state.output)
               if (Result.isSuccess(parsedTodos)) {
-                await this.connection
-                  .sessionUpdate({
+                await this.sendUpdate({
                     sessionId,
                     update: {
                       sessionUpdate: "plan",
                       entries: parsedTodos.success.map((todo) => {
-                        const status: PlanEntry["status"] =
-                          todo.status === "cancelled" ? "completed" : (todo.status as PlanEntry["status"])
-                        return {
-                          priority: "medium",
-                          status,
-                          content: todo.content,
-                        }
-                      }),
+                          const status: PlanEntry["status"] =
+                            todo.status === "cancelled" ? "completed" : (todo.status as PlanEntry["status"])
+                          return {
+                            priority: "medium",
+                            status,
+                            content: todo.content,
+                          }
+                        }),
                     },
-                  })
-                  .catch((err) => {
-                    log.error("failed to send session update for todo", { error: err })
                   })
               } else {
                 log.error("failed to parse todo output", { error: parsedTodos.failure })
               }
             }
 
-            await this.connection
-              .sessionUpdate({
+            await this.sendUpdate({
                 sessionId,
                 update: {
                   sessionUpdate: "tool_call_update",
@@ -945,15 +1285,12 @@ export class Agent implements ACPAgent {
                   },
                 },
               })
-              .catch((err) => {
-                log.error("failed to send tool completed to ACP", { error: err })
-              })
             break
           case "error":
+            this.cleanupToolThrottle(part.callID)
             this.toolStarts.delete(part.callID)
             this.bashSnapshots.delete(part.callID)
-            await this.connection
-              .sessionUpdate({
+            await this.sendUpdate({
                 sessionId,
                 update: {
                   sessionUpdate: "tool_call_update",
@@ -977,16 +1314,12 @@ export class Agent implements ACPAgent {
                   },
                 },
               })
-              .catch((err) => {
-                log.error("failed to send tool error to ACP", { error: err })
-              })
             break
         }
       } else if (part.type === "text") {
         if (part.text) {
           const audience: Role[] | undefined = part.synthetic ? ["assistant"] : part.ignored ? ["user"] : undefined
-          await this.connection
-            .sessionUpdate({
+          await this.sendUpdate({
               sessionId,
               update: {
                 sessionUpdate: message.info.role === "user" ? "user_message_chunk" : "agent_message_chunk",
@@ -997,9 +1330,6 @@ export class Agent implements ACPAgent {
                   ...(audience && { annotations: { audience } }),
                 },
               },
-            })
-            .catch((err) => {
-              log.error("failed to send text to ACP", { error: err })
             })
         }
       } else if (part.type === "file") {
@@ -1017,17 +1347,13 @@ export class Agent implements ACPAgent {
 
         if (url.startsWith("file://")) {
           // Local file reference - send as resource_link
-          await this.connection
-            .sessionUpdate({
+          await this.sendUpdate({
               sessionId,
               update: {
                 sessionUpdate: messageChunk,
                 messageId: message.info.id,
                 content: { type: "resource_link", uri: url, name: filename, mimeType: mime },
               },
-            })
-            .catch((err) => {
-              log.error("failed to send resource_link to ACP", { error: err })
             })
         } else if (url.startsWith("data:")) {
           // Embedded content - parse data URL and send as appropriate block type
@@ -1039,8 +1365,7 @@ export class Agent implements ACPAgent {
 
           if (effectiveMime.startsWith("image/")) {
             // Image - send as image block
-            await this.connection
-              .sessionUpdate({
+            await this.sendUpdate({
                 sessionId,
                 update: {
                   sessionUpdate: messageChunk,
@@ -1052,9 +1377,6 @@ export class Agent implements ACPAgent {
                     uri: pathToFileURL(filename).href,
                   },
                 },
-              })
-              .catch((err) => {
-                log.error("failed to send image to ACP", { error: err })
               })
           } else {
             // Non-image: text types get decoded, binary types stay as blob
@@ -1068,8 +1390,7 @@ export class Agent implements ACPAgent {
                 }
               : { uri: fileUri, mimeType: effectiveMime, blob: base64Data }
 
-            await this.connection
-              .sessionUpdate({
+            await this.sendUpdate({
                 sessionId,
                 update: {
                   sessionUpdate: messageChunk,
@@ -1077,16 +1398,12 @@ export class Agent implements ACPAgent {
                   content: { type: "resource", resource },
                 },
               })
-              .catch((err) => {
-                log.error("failed to send resource to ACP", { error: err })
-              })
           }
         }
         // URLs that don't match file:// or data: are skipped (unsupported)
       } else if (part.type === "reasoning") {
         if (part.text) {
-          await this.connection
-            .sessionUpdate({
+          await this.sendUpdate({
               sessionId,
               update: {
                 sessionUpdate: "agent_thought_chunk",
@@ -1097,12 +1414,25 @@ export class Agent implements ACPAgent {
                 },
               },
             })
-            .catch((err) => {
-              log.error("failed to send reasoning to ACP", { error: err })
-            })
         }
       }
     }
+  }
+
+  private static readonly TOOL_UPDATE_THROTTLE_MS = 1000
+
+  private shouldThrottleToolUpdate(callID: string): boolean {
+    const now = Date.now()
+    const lastSent = this.toolCallLastSent.get(callID)
+    if (lastSent !== undefined && now - lastSent < Agent.TOOL_UPDATE_THROTTLE_MS) {
+      return true
+    }
+    this.toolCallLastSent.set(callID, now)
+    return false
+  }
+
+  private cleanupToolThrottle(callID: string): void {
+    this.toolCallLastSent.delete(callID)
   }
 
   private bashOutput(part: ToolPart) {
@@ -1116,8 +1446,7 @@ export class Agent implements ACPAgent {
   private async toolStart(sessionId: string, part: ToolPart) {
     if (this.toolStarts.has(part.callID)) return
     this.toolStarts.add(part.callID)
-    await this.connection
-      .sessionUpdate({
+    await this.sendUpdate({
         sessionId,
         update: {
           sessionUpdate: "tool_call",
@@ -1128,9 +1457,6 @@ export class Agent implements ACPAgent {
           locations: [],
           rawInput: {},
         },
-      })
-      .catch((error) => {
-        log.error("failed to send tool pending to ACP", { error })
       })
   }
 
@@ -1254,7 +1580,7 @@ export class Agent implements ACPAgent {
     )
 
     setTimeout(() => {
-      void this.connection.sessionUpdate({
+      this.sendUpdate({
         sessionId,
         update: {
           sessionUpdate: "available_commands_update",
@@ -1353,6 +1679,11 @@ export class Agent implements ACPAgent {
   }
 
   async prompt(params: PromptRequest) {
+    // Clear stale state from previous prompt.
+    this.reconciledParts.clear()
+    this.sentDeltaChars.clear()
+    this.sentStepFinishParts.clear()
+
     const sessionID = params.sessionId
     const session = this.sessionManager.get(sessionID)
     const directory = session.cwd
@@ -1453,22 +1784,31 @@ export class Agent implements ACPAgent {
       return { name, args: rest.join(" ").trim() }
     })()
 
-    const buildUsage = (msg: AssistantMessage): Usage => ({
-      totalTokens:
-        msg.tokens.input +
-        msg.tokens.output +
-        msg.tokens.reasoning +
-        (msg.tokens.cache?.read ?? 0) +
-        (msg.tokens.cache?.write ?? 0),
-      inputTokens: msg.tokens.input,
-      outputTokens: msg.tokens.output,
-      thoughtTokens: msg.tokens.reasoning || undefined,
-      cachedReadTokens: msg.tokens.cache?.read || undefined,
-      cachedWriteTokens: msg.tokens.cache?.write || undefined,
-    })
+    // Check if the returned message has an error and throw if so
+    const checkMessageError = (info: { error?: { name?: string; data?: unknown } }) => {
+      if (!info.error) return
+      const name = info.error.name ?? "UnknownError"
+      const data = info.error.data as { message?: string } | string | undefined
+      const message = typeof data === "string" ? data : data?.message ?? "An error occurred"
+      const code = toErrorCode(name)
+      log.error("prompt error", { sessionID, name, message, code })
+      throw new RequestError(code, message)
+    }
+
+    // Check SDK-level error when data is missing
+    const checkSdkError = (error: unknown) => {
+      if (!error) return
+      const err = error as { name?: string; message?: string; data?: { message?: string } }
+      const name = err.name ?? "UnknownError"
+      const message = err.message ?? err.data?.message ?? "Request failed"
+      const code = toErrorCode(name)
+      log.error("sdk error", { sessionID, name, message, code, error })
+      throw new RequestError(code, message)
+    }
 
     if (!cmd) {
-      const response = await this.sdk.session.prompt({
+      const idlePromise = this.waitForIdle(sessionID)
+      const asyncResult = await this.sdk.session.promptAsync({
         sessionID,
         model: {
           providerID: model.providerID,
@@ -1479,13 +1819,26 @@ export class Agent implements ACPAgent {
         agent,
         directory,
       })
-      const msg = response.data?.info
+      if (asyncResult.error) checkSdkError(asyncResult.error)
 
-      await sendUsageUpdate(this.connection, this.sdk, sessionID, directory)
+      try {
+        await idlePromise
+      } catch (error) {
+        const err = error as { name?: string; data?: unknown; message?: string }
+        const name = err?.name ?? "UnknownError"
+        const data = err?.data as { message?: string } | string | undefined
+        const message = typeof data === "string" ? data : (data?.message ?? err?.message ?? "An error occurred")
+        const code = toErrorCode(name)
+        log.error("prompt error from idle", { sessionID, name, message, code })
+        throw new RequestError(code, message)
+      }
+
+      await this.drainUpdates()
+      await this.reconcileAssistantMessage(sessionID, directory)
+      await sendUsageUpdate(this, this.sdk, sessionID, directory)
 
       return {
         stopReason: "end_turn" as const,
-        usage: msg ? buildUsage(msg) : undefined,
         _meta: {},
       }
     }
@@ -1494,21 +1847,37 @@ export class Agent implements ACPAgent {
       .list({ directory }, { throwOnError: true })
       .then((x) => x.data!.find((c) => c.name === cmd.name))
     if (command) {
-      const response = await this.sdk.session.command({
+      const idlePromise = this.waitForIdle(sessionID)
+      // command has no async endpoint, fire without awaiting the result
+      this.sdk.session.command({
         sessionID,
         command: command.name,
         arguments: cmd.args,
         model: model.providerID + "/" + model.modelID,
         agent,
         directory,
+      }).catch((error) => {
+        log.error("command request failed", { sessionID, error })
       })
-      const msg = response.data?.info
 
-      await sendUsageUpdate(this.connection, this.sdk, sessionID, directory)
+      try {
+        await idlePromise
+      } catch (error) {
+        const err = error as { name?: string; data?: unknown; message?: string }
+        const name = err?.name ?? "UnknownError"
+        const data = err?.data as { message?: string } | string | undefined
+        const message = typeof data === "string" ? data : (data?.message ?? err?.message ?? "An error occurred")
+        const code = toErrorCode(name)
+        log.error("command error from idle", { sessionID, name, message, code })
+        throw new RequestError(code, message)
+      }
+
+      await this.drainUpdates()
+      await this.reconcileAssistantMessage(sessionID, directory)
+      await sendUsageUpdate(this, this.sdk, sessionID, directory)
 
       return {
         stopReason: "end_turn" as const,
-        usage: msg ? buildUsage(msg) : undefined,
         _meta: {},
       }
     }
@@ -1527,7 +1896,9 @@ export class Agent implements ACPAgent {
         break
     }
 
-    await sendUsageUpdate(this.connection, this.sdk, sessionID, directory)
+    await this.drainUpdates()
+    await this.reconcileAssistantMessage(sessionID, directory)
+    await sendUsageUpdate(this, this.sdk, sessionID, directory)
 
     return {
       stopReason: "end_turn" as const,
@@ -1545,9 +1916,17 @@ export class Agent implements ACPAgent {
       { throwOnError: true },
     )
   }
+
+  hasSession(sessionID: string): boolean {
+    return this.sessionManager.tryGet(sessionID) !== undefined
+  }
+
+  async sendSessionUpdate(params: Parameters<AgentSideConnection["sessionUpdate"]>[0]) {
+    await this.sendUpdate(params)
+  }
 }
 
-function toToolKind(toolName: string): ToolKind {
+export function toToolKind(toolName: string): ToolKind {
   const tool = toolName.toLocaleLowerCase()
   switch (tool) {
     case "bash":
@@ -1566,6 +1945,7 @@ function toToolKind(toolName: string): ToolKind {
     case "context7_get_library_docs":
       return "search"
 
+    case "list":
     case "read":
       return "read"
 
@@ -1574,7 +1954,7 @@ function toToolKind(toolName: string): ToolKind {
   }
 }
 
-function toLocations(toolName: string, input: Record<string, any>): { path: string }[] {
+export function toLocations(toolName: string, input: Record<string, any>): { path: string }[] {
   const tool = toolName.toLocaleLowerCase()
   switch (tool) {
     case "read":
@@ -1586,6 +1966,8 @@ function toLocations(toolName: string, input: Record<string, any>): { path: stri
       return input["path"] ? [{ path: input["path"] }] : []
     case "bash":
       return []
+    case "list":
+      return input["path"] ? [{ path: input["path"] }] : []
     default:
       return []
   }

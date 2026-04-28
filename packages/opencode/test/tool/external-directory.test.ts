@@ -9,7 +9,7 @@ import { tmpdir } from "../fixture/fixture"
 import type { Permission } from "../../src/permission"
 import { SessionID, MessageID } from "../../src/session/schema"
 
-const baseCtx: Omit<Tool.Context, "ask"> = {
+const baseCtx: Omit<Tool.Context, "ask" | "question"> = {
   sessionID: SessionID.make("ses_test"),
   messageID: MessageID.make(""),
   callID: "",
@@ -30,6 +30,7 @@ function makeCtx() {
       Effect.sync(() => {
         requests.push(req)
       }),
+    question: async () => [] as any,
   }
   return { requests, ctx }
 }

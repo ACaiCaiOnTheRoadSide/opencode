@@ -7,6 +7,8 @@ import { Agent } from "../agent/agent"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "../config"
 import { Effect, Schema } from "effect"
+import { ACP } from "../acp/agent"
+import { Bus } from "../bus"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): void
@@ -117,6 +119,120 @@ export const TaskTool = Tool.define(
 
       const messageID = MessageID.ascending()
 
+      // Forward child session tool events to ACP client
+      let unsubAcp: (() => void) | undefined
+      const acpAgent = ACP.getAgentForSession(ctx.sessionID)
+      const unsub = Bus.subscribe(MessageV2.Event.PartUpdated, async (evt) => {
+        if (evt.properties.part.sessionID !== nextSession.id) return
+        if (evt.properties.part.messageID === messageID) return
+        if (evt.properties.part.type !== "tool") return
+        const part = evt.properties.part
+
+        ctx.metadata({
+          title: params.description,
+          metadata: {
+            sessionId: nextSession.id,
+            model,
+          },
+        })
+
+        // Forward child tool events to ACP client with per-tool callIDs
+        if (acpAgent && ctx.callID) {
+          const meta = {
+            opencode: {
+              toolName: "Task",
+              parentCallId: ctx.callID,
+              sessionId: nextSession.id,
+            },
+          }
+          if (part.state.status === "pending") {
+            acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: part.callID,
+                title: part.tool,
+                kind: ACP.toToolKind(part.tool),
+                status: "pending",
+                locations: [],
+                rawInput: {},
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "running") {
+            acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "in_progress",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                locations: ACP.toLocations(part.tool, part.state.input),
+                rawInput: part.state.input,
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "completed") {
+            acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "completed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.state.title,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.output,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  output: part.state.output,
+                  metadata: part.state.metadata,
+                },
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "error") {
+            acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "failed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.error,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  error: part.state.error,
+                },
+                _meta: meta,
+              },
+            })
+          }
+        }
+      })
+      unsubAcp = unsub
+      ctx.abort.addEventListener("abort", unsub)
+
       function cancel() {
         ops.cancel(nextSession.id)
       }
@@ -162,6 +278,10 @@ export const TaskTool = Tool.define(
         () =>
           Effect.sync(() => {
             ctx.abort.removeEventListener("abort", cancel)
+            if (unsubAcp) {
+              ctx.abort.removeEventListener("abort", unsubAcp)
+              unsubAcp()
+            }
           }),
       )
     })
