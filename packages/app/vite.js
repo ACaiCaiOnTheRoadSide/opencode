@@ -14,6 +14,7 @@ export default [
     config() {
       return {
         resolve: {
+          conditions: ["bun", "import", "module", "default"],
           alias: {
             "@": fileURLToPath(new URL("./src", import.meta.url)),
           },

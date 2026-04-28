@@ -87,6 +87,7 @@ describe("Tool.define", () => {
       ask() {
         return Effect.void
       },
+      question: async () => [] as any,
     }
     const tool = await Effect.runPromise(info.init())
     const execute = tool.execute as unknown as (args: unknown, ctx: Tool.Context) => ReturnType<typeof tool.execute>
