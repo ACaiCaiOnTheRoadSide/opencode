@@ -56,8 +56,10 @@ export const AcpCommand = effectCmd({
     const stream = ndJsonStream(input, output)
     const agent = ACP.init({ sdk })
 
+    let activeAgent: ReturnType<typeof agent.create> | undefined
     new AgentSideConnection((conn) => {
-      return agent.create(conn, { sdk })
+      activeAgent = agent.create(conn, { sdk })
+      return activeAgent
     }, stream)
 
     log.info("setup connection")
@@ -69,5 +71,6 @@ export const AcpCommand = effectCmd({
           process.stdin.on("error", reject)
         }),
     )
+    if (activeAgent) agent.remove(activeAgent)
   }),
 })

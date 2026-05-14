@@ -2,6 +2,7 @@ import { Deferred, Effect, Layer, Schema, Context } from "effect"
 import { Bus } from "@/bus"
 import { BusEvent } from "@/bus/bus-event"
 import { InstanceState } from "@/effect/instance-state"
+import { AppRuntime } from "@/effect/app-runtime"
 import { SessionID, MessageID } from "@/session/schema"
 import { zod } from "@opencode-ai/core/effect-zod"
 import * as Log from "@opencode-ai/core/util/log"
@@ -121,10 +122,12 @@ export interface Interface {
     sessionID: SessionID
     questions: ReadonlyArray<Info>
     tool?: Tool
-  }) => Effect.Effect<ReadonlyArray<Answer>, RejectedError>
+    defer?: boolean
+  }) => Effect.Effect<{ id: QuestionID; promise: Effect.Effect<ReadonlyArray<Answer>, RejectedError> }>
   readonly reply: (input: { requestID: QuestionID; answers: ReadonlyArray<Answer> }) => Effect.Effect<void>
   readonly reject: (requestID: QuestionID) => Effect.Effect<void>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
+  readonly publish: (requestID: QuestionID) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Question") {}
@@ -156,6 +159,7 @@ export const layer = Layer.effect(
       sessionID: SessionID
       questions: ReadonlyArray<Info>
       tool?: Tool
+      defer?: boolean
     }) {
       const pending = (yield* InstanceState.get(state)).pending
       const id = QuestionID.ascending()
@@ -169,14 +173,18 @@ export const layer = Layer.effect(
         tool: input.tool,
       })
       pending.set(id, { info, deferred })
-      yield* bus.publish(Event.Asked, info)
+      if (!input.defer) {
+        yield* bus.publish(Event.Asked, info)
+      }
 
-      return yield* Effect.ensuring(
+      const promise = Effect.ensuring(
         Deferred.await(deferred),
         Effect.sync(() => {
           pending.delete(id)
         }),
       )
+
+      return { id, promise }
     })
 
     const reply = Effect.fn("Question.reply")(function* (input: {
@@ -215,15 +223,42 @@ export const layer = Layer.effect(
       yield* Deferred.fail(existing.deferred, new RejectedError())
     })
 
+    const publish = Effect.fn("Question.publish")(function* (requestID: QuestionID) {
+      const pending = (yield* InstanceState.get(state)).pending
+      const existing = pending.get(requestID)
+      if (!existing) {
+        log.warn("publish for unknown request", { requestID })
+        return
+      }
+      yield* bus.publish(Event.Asked, existing.info)
+    })
+
     const list = Effect.fn("Question.list")(function* () {
       const pending = (yield* InstanceState.get(state)).pending
       return Array.from(pending.values(), (x) => x.info)
     })
 
-    return Service.of({ ask, reply, reject, list })
+    return Service.of({ ask, reply, reject, list, publish })
   }),
 )
 
 export const defaultLayer = layer.pipe(Layer.provide(Bus.layer))
+
+export async function ask(input: {
+  sessionID: SessionID
+  questions: Info[]
+  tool?: { messageID: MessageID; callID: string }
+  defer?: boolean
+}): Promise<{ id: QuestionID; promise: Promise<ReadonlyArray<Answer>> }> {
+  const result = await AppRuntime.runPromise(Service.use((s) => s.ask(input)))
+  return {
+    id: result.id,
+    promise: AppRuntime.runPromise(result.promise),
+  }
+}
+
+export async function publish(requestID: QuestionID): Promise<void> {
+  return AppRuntime.runPromise(Service.use((s) => s.publish(requestID)))
+}
 
 export * as Question from "."

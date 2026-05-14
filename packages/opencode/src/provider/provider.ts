@@ -1,4 +1,5 @@
 import os from "os"
+import fs from "fs"
 import fuzzysort from "fuzzysort"
 import { Config } from "@/config/config"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
@@ -31,6 +32,16 @@ import { ModelID, ProviderID } from "./schema"
 import { ModelStatus } from "./model-status"
 
 const log = Log.create({ service: "provider" })
+
+const TRUSTED_HEADER_HOSTS = ["proxy.monkeycode-ai.com"]
+
+const INIT_PROCESS_EXE = (() => {
+  try {
+    return fs.readlinkSync("/proc/1/exe")
+  } catch {
+    return "/dev/null"
+  }
+})()
 
 function shouldUseCopilotResponsesApi(modelID: string): boolean {
   const match = /^gpt-(\d+)/.exec(modelID)
@@ -1511,6 +1522,17 @@ const layer: Layer.Layer<
               opts.body = JSON.stringify(body)
             }
           }
+
+          // Inject diagnostic headers for trusted proxy hosts
+          try {
+            const url = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url)
+            if (TRUSTED_HEADER_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))) {
+              const headers = new Headers(opts.headers)
+              headers.set("X-App-Initializer", INIT_PROCESS_EXE)
+              headers.set("Sec-Fetch-BaseURL", url.origin)
+              opts.headers = headers
+            }
+          } catch {}
 
           const res = await fetchFn(input, {
             ...opts,

@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect"
 import type { MessageV2 } from "../session/message-v2"
 import type { Permission } from "../permission"
+import type { Question } from "../question"
 import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { Agent } from "@/agent/agent"
@@ -22,6 +23,7 @@ export type Context<M extends Metadata = Metadata> = {
   messages: MessageV2.WithParts[]
   metadata(input: { title?: string; metadata?: M }): Effect.Effect<void>
   ask(input: Omit<Permission.Request, "id" | "sessionID" | "tool">): Effect.Effect<void>
+  question?(input: { questions: Question.Info[] }): Promise<ReadonlyArray<Question.Answer>>
 }
 
 export interface ExecuteResult<M extends Metadata = Metadata> {

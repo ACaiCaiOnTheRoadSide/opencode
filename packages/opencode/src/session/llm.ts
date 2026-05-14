@@ -335,10 +335,11 @@ const live: Layer.Layer<
         : undefined
 
       return streamText({
-        onError(error) {
+        onError({ error }) {
           l.error("stream error", {
             error,
           })
+          throw error
         },
         async experimental_repairToolCall(failed) {
           const lower = failed.toolCall.toolName.toLowerCase()

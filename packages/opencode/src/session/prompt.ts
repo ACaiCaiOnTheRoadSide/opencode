@@ -37,6 +37,7 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
+import { Question } from "@/question"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
 import { Shell } from "@/shell/shell"
@@ -371,7 +372,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       model: Provider.Model
       session: Session.Info
       tools?: Record<string, boolean>
-      processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
+      processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "queueQuestion">
       bypassAgentCheck: boolean
       messages: MessageV2.WithParts[]
     }) {
@@ -411,6 +412,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
             })
             .pipe(Effect.orDie),
+        question: ({ questions }) =>
+          input.processor.queueQuestion({
+            questions,
+            sessionID: input.session.id,
+            tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+          }),
       })
 
       for (const item of yield* registry.tools({
@@ -640,6 +647,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
               .pipe(Effect.orDie),
+          question: async ({ questions }: { questions: any[] }) => {
+            const result = await Question.ask({
+              sessionID,
+              questions,
+              defer: true,
+            })
+            return result.promise
+          },
         })
         .pipe(
           Effect.catchCause((cause) => {
@@ -1105,6 +1120,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     messages: [],
                     metadata: () => Effect.void,
                     ask: () => Effect.void,
+                    question: async () => [],
                   })
                   .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
               }
