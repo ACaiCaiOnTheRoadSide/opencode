@@ -301,14 +301,22 @@ experimentalModels.instance(
 )
 
 it.instance(
-  "custom DeepSeek openai-compatible model defaults interleaved reasoning field",
+  "custom DeepSeek and MiMo openai-compatible models default interleaved reasoning field",
   Effect.gen(function* () {
     const providers = yield* Provider.Service.use((provider) => provider.list())
     const provider = providers[ProviderID.make("custom-provider")]
     expect(provider.models["deepseek-r1"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2-omni"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2.5-pro"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2-flash"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2-pro"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2.5"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
     expect(provider.models["deepseek-details"].capabilities.interleaved).toEqual({ field: "reasoning_details" })
     expect(provider.models["custom-model"].capabilities.interleaved).toBe(false)
     expect(providers[ProviderID.make("custom-anthropic-provider")].models["deepseek-r1"].capabilities.interleaved).toBe(
+      false,
+    )
+    expect(providers[ProviderID.make("custom-anthropic-provider")].models["mimo-v2.5-pro"].capabilities.interleaved).toBe(
       false,
     )
   }),
@@ -327,6 +335,21 @@ it.instance(
               name: "DeepSeek Details",
               interleaved: { field: "reasoning_details" },
             },
+            "mimo-v2-omni": {
+              name: "MiMo V2 Omni",
+            },
+            "mimo-v2.5-pro": {
+              name: "MiMo V2.5 Pro",
+            },
+            "mimo-v2-flash": {
+              name: "MiMo V2 Flash",
+            },
+            "mimo-v2-pro": {
+              name: "MiMo V2 Pro",
+            },
+            "mimo-v2.5": {
+              name: "MiMo V2.5",
+            },
             "custom-model": {
               name: "Custom Model",
             },
@@ -342,6 +365,9 @@ it.instance(
           models: {
             "deepseek-r1": {
               name: "DeepSeek R1",
+            },
+            "mimo-v2.5-pro": {
+              name: "MiMo V2.5 Pro",
             },
           },
           options: {
@@ -1372,6 +1398,49 @@ test("model defaults tool_call to true when not specified", async () => {
     fn: async (ctx) => {
       const providers = await list(ctx)
       expect(providers[ProviderID.make("default-tools")].models["model"].capabilities.toolcall).toBe(true)
+    },
+  })
+})
+
+test("custom openai-compatible Kimi model defaults to reasoning_content interleaved", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          provider: {
+            moonshot: {
+              name: "Moonshot",
+              npm: "@ai-sdk/openai-compatible",
+              env: [],
+              models: {
+                "kimi-k2.5": {
+                  name: "Kimi K2.5",
+                  reasoning: true,
+                },
+                "moonshotai/kimi-k2.6": {
+                  name: "Kimi K2.6",
+                  reasoning: true,
+                },
+              },
+              options: { apiKey: "test" },
+            },
+          },
+        }),
+      )
+    },
+  })
+  await withTestInstance({
+    directory: tmp.path,
+    fn: async (ctx) => {
+      const providers = await list(ctx)
+      expect(providers[ProviderID.make("moonshot")].models["kimi-k2.5"].capabilities.interleaved).toEqual({
+        field: "reasoning_content",
+      })
+      expect(providers[ProviderID.make("moonshot")].models["moonshotai/kimi-k2.6"].capabilities.interleaved).toEqual({
+        field: "reasoning_content",
+      })
     },
   })
 })

@@ -12,7 +12,8 @@ import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
-import type { SessionID } from "./schema"
+import type { SessionID, MessageID } from "./schema"
+import { QuestionID } from "@/question/schema"
 import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
@@ -50,6 +51,12 @@ export interface Handle {
       attachments?: MessageV2.FilePart[]
     },
   ) => Effect.Effect<void>
+  readonly queueQuestion: (input: {
+    questions: Question.Info[]
+    sessionID: SessionID
+    tool?: { messageID: MessageID; callID: string }
+  }) => Promise<ReadonlyArray<Question.Answer>>
+  readonly publishPendingQuestions: () => Promise<void>
   readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
 }
 
@@ -419,6 +426,9 @@ export const layer = Layer.effect(
                 ? { ...value.providerMetadata, providerExecuted: true }
                 : value.providerMetadata,
             }))
+
+            // Publish any deferred questions now that tool-call updates have been sent
+            yield* Effect.promise(() => publishPendingQuestions())
 
             const parts = MessageV2.parts(ctx.assistantMessage.id)
             const recentParts = parts.slice(-DOOM_LOOP_THRESHOLD)
@@ -847,12 +857,34 @@ export const layer = Layer.effect(
         })
       })
 
+      const pendingQuestions: Array<{ id: QuestionID }> = []
+
+      const queueQuestion: Handle["queueQuestion"] = async (input) => {
+        const result = await Question.ask({
+          sessionID: input.sessionID,
+          questions: input.questions,
+          tool: input.tool,
+          defer: true,
+        })
+        pendingQuestions.push({ id: result.id })
+        return result.promise
+      }
+
+      const publishPendingQuestions: Handle["publishPendingQuestions"] = async () => {
+        const items = pendingQuestions.splice(0)
+        for (const item of items) {
+          await Question.publish(item.id)
+        }
+      }
+
       return {
         get message() {
           return ctx.assistantMessage
         },
         updateToolCall,
         completeToolCall,
+        queueQuestion,
+        publishPendingQuestions,
         process,
       } satisfies Handle
     })

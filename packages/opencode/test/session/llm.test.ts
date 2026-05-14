@@ -315,10 +315,30 @@ describe("session.llm.ai-sdk adapter", () => {
     ])
 
     expect(events).toMatchObject([
+      { type: "text-start", id: "text-0" },
       { type: "text-delta", id: "text-0", text: "implicit text" },
       { type: "text-end", id: "text-0" },
+      { type: "reasoning-start", id: "reasoning-0" },
       { type: "reasoning-delta", id: "reasoning-0", text: "implicit reasoning" },
       { type: "reasoning-end", id: "reasoning-0" },
+    ])
+  })
+
+  test("opens separate blocks for implicit reasoning and text deltas", async () => {
+    const events = await adapt([
+      uncheckedAdapterEvent({ type: "reasoning-delta", text: "thinking" }),
+      uncheckedAdapterEvent({ type: "reasoning-end" }),
+      uncheckedAdapterEvent({ type: "text-delta", text: "answer" }),
+      uncheckedAdapterEvent({ type: "text-end" }),
+    ])
+
+    expect(events).toMatchObject([
+      { type: "reasoning-start", id: "reasoning-0" },
+      { type: "reasoning-delta", id: "reasoning-0", text: "thinking" },
+      { type: "reasoning-end", id: "reasoning-0" },
+      { type: "text-start", id: "text-0" },
+      { type: "text-delta", id: "text-0", text: "answer" },
+      { type: "text-end", id: "text-0" },
     ])
   })
 
@@ -443,8 +463,10 @@ describe("session.llm.ai-sdk adapter", () => {
 
     expect(secondStream).toMatchObject([
       { type: "step-start", index: 0 },
+      { type: "text-start", id: "text-0" },
       { type: "text-delta", id: "text-0", text: "second" },
       { type: "text-end", id: "text-0" },
+      { type: "reasoning-start", id: "reasoning-0" },
       { type: "reasoning-delta", id: "reasoning-0", text: "second reasoning" },
       { type: "reasoning-end", id: "reasoning-0" },
     ])

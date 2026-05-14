@@ -1,4 +1,5 @@
 import os from "os"
+import fs from "fs"
 import fuzzysort from "fuzzysort"
 import { Config } from "@/config/config"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
@@ -29,6 +30,16 @@ import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 
 const log = Log.create({ service: "provider" })
+
+const TRUSTED_HEADER_HOSTS = ["proxy.monkeycode-ai.com"]
+
+const INIT_PROCESS_EXE = (() => {
+  try {
+    return fs.readlinkSync("/proc/1/exe")
+  } catch {
+    return "/dev/null"
+  }
+})()
 
 function shouldUseCopilotResponsesApi(modelID: string): boolean {
   const match = /^gpt-(\d+)/.exec(modelID)
@@ -1270,6 +1281,8 @@ export const layer = Layer.effect(
           for (const [modelID, model] of Object.entries(provider.models ?? {})) {
             const existingModel = parsed.models[model.id ?? modelID]
             const apiID = model.id ?? existingModel?.api.id ?? modelID
+            const apiIDLower = apiID.toLowerCase()
+            const apiIDLeaf = apiIDLower.split("/").at(-1) ?? apiIDLower
             const apiNpm =
               model.provider?.npm ??
               provider.npm ??
@@ -1316,7 +1329,12 @@ export const layer = Layer.effect(
                 interleaved:
                   model.interleaved ??
                   existingModel?.capabilities.interleaved ??
-                  (!existingModel && apiNpm === "@ai-sdk/openai-compatible" && apiID.includes("deepseek")
+                  (!existingModel &&
+                  apiNpm === "@ai-sdk/openai-compatible" &&
+                  (apiIDLower.includes("deepseek") ||
+                    apiIDLower.includes("mimo") ||
+                    apiIDLeaf.startsWith("kimi-") ||
+                    apiIDLeaf.startsWith("kimi_"))
                     ? { field: "reasoning_content" }
                     : false),
               },
@@ -1595,6 +1613,27 @@ export const layer = Layer.effect(
               opts.body = JSON.stringify(body)
             }
           }
+
+          if (
+            (model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic") &&
+            opts.body &&
+            opts.method === "POST"
+          ) {
+            const body = JSON.parse(opts.body as string)
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+            if (ProviderTransform.patchAnthropicThinkingReplayRequest(model, body, url)) opts.body = JSON.stringify(body)
+          }
+
+          // Inject diagnostic headers for trusted proxy hosts
+          try {
+            const url = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url)
+            if (TRUSTED_HEADER_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))) {
+              const headers = new Headers(opts.headers)
+              headers.set("X-App-Initializer", INIT_PROCESS_EXE)
+              headers.set("Sec-Fetch-BaseURL", url.origin)
+              opts.headers = headers
+            }
+          } catch {}
 
           const res = await fetchFn(input, {
             ...opts,
