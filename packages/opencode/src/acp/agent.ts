@@ -21,16 +21,50 @@ import type { OpencodeClient } from "@opencode-ai/sdk/v2"
 import * as ACPError from "./error"
 import * as ACPService from "./service"
 
+// Re-export the per-tool kind/location helpers from acp/tool so external
+// consumers (notably tool/task.ts's subagent event forwarder) can keep the
+// flat `ACP.toToolKind(...)` / `ACP.toLocations(...)` call style.
+export { toToolKind, toLocations } from "./tool"
+
+// Module-level registry of all live Agent instances so external code (e.g. the
+// Task tool which forwards subagent tool events) can look up the Agent that
+// owns a given parent sessionID without going through Effect runtime.
+const agents = new Set<Agent>()
+
 export function init({ sdk: _sdk }: { sdk: OpencodeClient }) {
   return {
     create: (connection: AgentSideConnection) => {
-      return new Agent(ACPService.make({ sdk: _sdk, connection }))
+      const agent = new Agent(ACPService.make({ sdk: _sdk, connection }))
+      agents.add(agent)
+      return agent
+    },
+    remove: (agent: Agent) => {
+      agents.delete(agent)
     },
   }
 }
 
+export function getAgentForSession(sessionID: string): Agent | undefined {
+  for (const agent of agents) {
+    if (agent.hasSession(sessionID)) return agent
+  }
+  return undefined
+}
+
 export class Agent implements ACPAgent {
+  // Sessions this Agent has created or loaded. Updated synchronously alongside
+  // the underlying service calls so getAgentForSession() is sync-safe.
+  private readonly sessionIDs = new Set<string>()
+
   constructor(private readonly service: ACPService.Interface) {}
+
+  hasSession(sessionID: string): boolean {
+    return this.sessionIDs.has(sessionID)
+  }
+
+  async sendSessionUpdate(params: Parameters<AgentSideConnection["sessionUpdate"]>[0]) {
+    return this.service.sendSessionUpdate(params)
+  }
 
   initialize(params: InitializeRequest) {
     return run(this.service.initialize(params))
@@ -40,28 +74,38 @@ export class Agent implements ACPAgent {
     return run(this.service.authenticate(params))
   }
 
-  newSession(params: NewSessionRequest) {
-    return run(this.service.newSession(params))
+  async newSession(params: NewSessionRequest) {
+    const response = await run(this.service.newSession(params))
+    this.sessionIDs.add(response.sessionId)
+    return response
   }
 
-  loadSession(params: LoadSessionRequest) {
-    return run(this.service.loadSession(params))
+  async loadSession(params: LoadSessionRequest) {
+    const response = await run(this.service.loadSession(params))
+    this.sessionIDs.add(params.sessionId)
+    return response
   }
 
   listSessions(params: ListSessionsRequest) {
     return run(this.service.listSessions(params))
   }
 
-  resumeSession(params: ResumeSessionRequest) {
-    return run(this.service.resumeSession(params))
+  async resumeSession(params: ResumeSessionRequest) {
+    const response = await run(this.service.resumeSession(params))
+    this.sessionIDs.add(params.sessionId)
+    return response
   }
 
-  closeSession(params: CloseSessionRequest) {
-    return run(this.service.closeSession(params))
+  async closeSession(params: CloseSessionRequest) {
+    const response = await run(this.service.closeSession(params))
+    this.sessionIDs.delete(params.sessionId)
+    return response
   }
 
-  unstable_forkSession(params: ForkSessionRequest) {
-    return run(this.service.forkSession(params))
+  async unstable_forkSession(params: ForkSessionRequest) {
+    const response = await run(this.service.forkSession(params))
+    this.sessionIDs.add(response.sessionId)
+    return response
   }
 
   setSessionConfigOption(params: SetSessionConfigOptionRequest) {

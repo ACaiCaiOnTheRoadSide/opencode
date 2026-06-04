@@ -60,6 +60,7 @@ export function toToolKind(toolName: string): ToolKind {
       return "search"
 
     case "read":
+    case "list":
       return "read"
 
     default:
@@ -76,6 +77,7 @@ export function toLocations(toolName: string, input: ToolInput): ToolCallLocatio
     case "write":
       return locationFrom(input.filePath ?? input.filepath)
 
+    case "list":
     case "grep":
     case "glob":
     case "repo_clone":

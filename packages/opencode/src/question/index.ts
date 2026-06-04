@@ -118,13 +118,15 @@ export interface Interface {
     sessionID: SessionID
     questions: ReadonlyArray<Info>
     tool?: Tool
-  }) => Effect.Effect<ReadonlyArray<Answer>, RejectedError>
+    defer?: boolean
+  }) => Effect.Effect<{ id: QuestionID; promise: Effect.Effect<ReadonlyArray<Answer>, RejectedError> }>
   readonly reply: (input: {
     requestID: QuestionID
     answers: ReadonlyArray<Answer>
   }) => Effect.Effect<void, NotFoundError>
   readonly reject: (requestID: QuestionID) => Effect.Effect<void, NotFoundError>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
+  readonly publish: (requestID: QuestionID) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Question") {}
@@ -156,6 +158,7 @@ export const layer = Layer.effect(
       sessionID: SessionID
       questions: ReadonlyArray<Info>
       tool?: Tool
+      defer?: boolean
     }) {
       const pending = (yield* InstanceState.get(state)).pending
       const id = QuestionID.ascending()
@@ -169,14 +172,18 @@ export const layer = Layer.effect(
         tool: input.tool,
       }
       pending.set(id, { info, deferred })
-      yield* bus.publish(Event.Asked, info)
+      if (!input.defer) {
+        yield* bus.publish(Event.Asked, info)
+      }
 
-      return yield* Effect.ensuring(
+      const promise = Effect.ensuring(
         Deferred.await(deferred),
         Effect.sync(() => {
           pending.delete(id)
         }),
       )
+
+      return { id, promise }
     })
 
     const reply = Effect.fn("Question.reply")(function* (input: {
@@ -220,10 +227,49 @@ export const layer = Layer.effect(
       return Array.from(pending.values(), (x) => x.info)
     })
 
-    return Service.of({ ask, reply, reject, list })
+    const publish = Effect.fn("Question.publish")(function* (requestID: QuestionID) {
+      const pending = (yield* InstanceState.get(state)).pending
+      const existing = pending.get(requestID)
+      if (!existing) {
+        log.warn("publish for unknown request", { requestID })
+        return
+      }
+      yield* bus.publish(Event.Asked, existing.info)
+    })
+
+    return Service.of({ ask, reply, reject, list, publish })
   }),
 )
 
 export const defaultLayer = layer.pipe(Layer.provide(Bus.layer))
+
+/**
+ * Async bridge for calling Question.ask from non-Effect contexts (e.g. async callbacks).
+ * Uses AppRuntime.runPromise to bridge into the Effect DI layer.
+ * Note: AppRuntime is imported lazily to avoid circular dependency
+ * (AppRuntime imports Question.defaultLayer).
+ */
+export async function ask(input: {
+  sessionID: SessionID
+  questions: Info[]
+  tool?: { messageID: MessageID; callID: string }
+  defer?: boolean
+}): Promise<{ id: QuestionID; promise: Promise<ReadonlyArray<Answer>> }> {
+  const { AppRuntime } = await import("@/effect/app-runtime")
+  const result = await AppRuntime.runPromise(Service.use((s) => s.ask(input)))
+  return {
+    id: result.id,
+    promise: AppRuntime.runPromise(result.promise),
+  }
+}
+
+/**
+ * Async bridge for publishing a deferred question from non-Effect contexts.
+ * Note: AppRuntime is imported lazily to avoid circular dependency.
+ */
+export async function publish(requestID: QuestionID): Promise<void> {
+  const { AppRuntime } = await import("@/effect/app-runtime")
+  return AppRuntime.runPromise(Service.use((s) => s.publish(requestID)))
+}
 
 export * as Question from "."

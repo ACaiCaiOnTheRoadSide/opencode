@@ -32,6 +32,7 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
+import { Question } from "@/question"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
 import { Shell } from "@/shell/shell"
@@ -394,6 +395,14 @@ export const layer = Layer.effect(
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
               .pipe(Effect.orDie),
+          question: async ({ questions }: { questions: any[] }) => {
+            const result = await Question.ask({
+              sessionID,
+              questions,
+              defer: true,
+            })
+            return result.promise
+          },
         })
         .pipe(
           Effect.catchCause((cause) => {
@@ -887,6 +896,7 @@ export const layer = Layer.effect(
                     messages: [],
                     metadata: () => Effect.void,
                     ask: () => Effect.void,
+                    question: async () => [],
                   })
                   .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
               }

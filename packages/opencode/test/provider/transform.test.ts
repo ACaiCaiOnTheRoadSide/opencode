@@ -1070,6 +1070,41 @@ describe("ProviderTransform.schema - moonshot $ref siblings", () => {
 })
 
 describe("ProviderTransform.message - DeepSeek reasoning content", () => {
+  const deepSeekModel = {
+    id: ModelID.make("deepseek/deepseek-chat"),
+    providerID: ProviderID.make("deepseek"),
+    api: {
+      id: "deepseek-chat",
+      url: "https://api.deepseek.com",
+      npm: "@ai-sdk/openai-compatible",
+    },
+    name: "DeepSeek Chat",
+    capabilities: {
+      temperature: true,
+      reasoning: true,
+      attachment: false,
+      toolcall: true,
+      input: { text: true, audio: false, image: false, video: false, pdf: false },
+      output: { text: true, audio: false, image: false, video: false, pdf: false },
+      interleaved: {
+        field: "reasoning_content",
+      },
+    },
+    cost: {
+      input: 0.001,
+      output: 0.002,
+      cache: { read: 0.0001, write: 0.0002 },
+    },
+    limit: {
+      context: 128000,
+      output: 8192,
+    },
+    status: "active",
+    options: {},
+    headers: {},
+    release_date: "2023-04-01",
+  } as const
+
   test("DeepSeek with tool calls includes reasoning_content in providerOptions", () => {
     const msgs = [
       {
@@ -1088,40 +1123,7 @@ describe("ProviderTransform.message - DeepSeek reasoning content", () => {
 
     const result = ProviderTransform.message(
       msgs,
-      {
-        id: ModelID.make("deepseek/deepseek-chat"),
-        providerID: ProviderID.make("deepseek"),
-        api: {
-          id: "deepseek-chat",
-          url: "https://api.deepseek.com",
-          npm: "@ai-sdk/openai-compatible",
-        },
-        name: "DeepSeek Chat",
-        capabilities: {
-          temperature: true,
-          reasoning: true,
-          attachment: false,
-          toolcall: true,
-          input: { text: true, audio: false, image: false, video: false, pdf: false },
-          output: { text: true, audio: false, image: false, video: false, pdf: false },
-          interleaved: {
-            field: "reasoning_content",
-          },
-        },
-        cost: {
-          input: 0.001,
-          output: 0.002,
-          cache: { read: 0.0001, write: 0.0002 },
-        },
-        limit: {
-          context: 128000,
-          output: 8192,
-        },
-        status: "active",
-        options: {},
-        headers: {},
-        release_date: "2023-04-01",
-      },
+      deepSeekModel,
       {},
     )
 
@@ -1135,6 +1137,415 @@ describe("ProviderTransform.message - DeepSeek reasoning content", () => {
       },
     ])
     expect(result[0].providerOptions?.openaiCompatible?.reasoning_content).toBe("Let me think about this...")
+  })
+
+  test("DeepSeek preserves existing reasoning_content on second interleaved pass", () => {
+    const result = ProviderTransform.message(
+      [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "test",
+              toolName: "bash",
+              input: { command: "echo hello" },
+            },
+          ],
+          providerOptions: {
+            openaiCompatible: {
+              reasoning_content: "Already extracted reasoning",
+            },
+          },
+        },
+      ] as any[],
+      deepSeekModel,
+      {},
+    )
+
+    expect(result[0].providerOptions?.openaiCompatible?.reasoning_content).toBe("Already extracted reasoning")
+  })
+
+  test("DeepSeek still sends empty reasoning_content when no reasoning exists", () => {
+    const result = ProviderTransform.message(
+      [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "test",
+              toolName: "bash",
+              input: { command: "echo hello" },
+            },
+          ],
+        },
+      ] as any[],
+      deepSeekModel,
+      {},
+    )
+
+    expect(result[0].providerOptions?.openaiCompatible?.reasoning_content).toBe("")
+  })
+
+  test.each(["deepseek-chat", "mimo-v2.5-pro", "kimi-k2.5", "kimi-k2.6", "moonshotai/kimi-k2.5"])(
+    "Anthropic-compatible %s preserves reasoning content for thinking block replay",
+    (apiID) => {
+      const result = ProviderTransform.message(
+        [
+          {
+            role: "assistant",
+            content: [
+              { type: "reasoning", text: "thinking before the tool call" },
+              {
+                type: "tool-call",
+                toolCallId: "test",
+                toolName: "bash",
+                input: { command: "echo hello" },
+              },
+            ],
+          },
+        ] as any[],
+        {
+          ...deepSeekModel,
+          id: ModelID.make(`anthropic/${apiID}`),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: apiID,
+            url: "https://api.example.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        {},
+      )
+
+      expect(result[0].content).toMatchObject([
+        { type: "reasoning", text: "thinking before the tool call" },
+        {
+          type: "tool-call",
+          toolCallId: "test",
+          toolName: "bash",
+          input: { command: "echo hello" },
+        },
+      ])
+      expect(result[0].providerOptions?.openaiCompatible?.reasoning_content).toBeUndefined()
+    },
+  )
+
+  test.each([
+    "mimo-v2.5-pro",
+    "xiaomi/mimo-v2.5-pro",
+    "openrouter/xiaomi/mimo-v2.5-pro",
+    "kimi-k2.5",
+    "kimi-k2.6",
+    "moonshotai/kimi-k2.5",
+  ])(
+    "Anthropic-compatible %s injects placeholder reasoning for tool-call replay",
+    (apiID) => {
+      const result = ProviderTransform.message(
+        [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "test",
+                toolName: "bash",
+                input: { command: "echo hello" },
+              },
+            ],
+          },
+        ] as any[],
+        {
+          ...deepSeekModel,
+          id: ModelID.make(`anthropic/${apiID}`),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: apiID,
+            url: "https://api.example.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        {},
+      )
+
+      expect(result[0].content).toMatchObject([
+        { type: "reasoning", text: " " },
+        {
+          type: "tool-call",
+          toolCallId: "test",
+          toolName: "bash",
+          input: { command: "echo hello" },
+        },
+      ])
+    },
+  )
+
+  test("Anthropic-compatible MiMo keeps placeholder with tool-call after trailing text split", () => {
+    const result = ProviderTransform.message(
+      [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "test",
+              toolName: "bash",
+              input: { command: "echo hello" },
+            },
+            { type: "text", text: "done" },
+          ],
+        },
+      ] as any[],
+      {
+        ...deepSeekModel,
+        id: ModelID.make("anthropic/mimo-v2.5-pro"),
+        providerID: ProviderID.make("custom-anthropic-provider"),
+        api: {
+          id: "mimo-v2.5-pro",
+          url: "https://api.example.com/anthropic",
+          npm: "@ai-sdk/anthropic",
+        },
+      },
+      {},
+    )
+
+    expect(result).toHaveLength(2)
+    expect(result[0].content).toMatchObject([{ type: "text", text: "done" }])
+    expect(result[1].content).toMatchObject([
+      { type: "reasoning", text: " " },
+      {
+        type: "tool-call",
+        toolCallId: "test",
+        toolName: "bash",
+        input: { command: "echo hello" },
+      },
+    ])
+  })
+
+  test.each(["minimax-text-01", "mimowave-7b", "phi-4-mimo-style"])(
+    "Anthropic-compatible lookalike %s does not inject MiMo placeholder",
+    (apiID) => {
+      const result = ProviderTransform.message(
+        [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "test",
+                toolName: "bash",
+                input: { command: "echo hello" },
+              },
+            ],
+          },
+        ] as any[],
+        {
+          ...deepSeekModel,
+          id: ModelID.make(`anthropic/${apiID}`),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: apiID,
+            url: "https://api.example.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        {},
+      )
+
+      expect(result[0].content).toMatchObject([
+        {
+          type: "tool-call",
+          toolCallId: "test",
+          toolName: "bash",
+          input: { command: "echo hello" },
+        },
+      ])
+    },
+  )
+
+  test.each(["mimo-v2.5-pro", "kimi-k2.5", "kimi-k2.6", "moonshotai/kimi-k2.5"])(
+    "%s final Anthropic request body injects unsigned thinking before tool_use",
+    (apiID) => {
+      const body = {
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "test",
+                name: "bash",
+                input: { command: "echo hello" },
+              },
+            ],
+          },
+        ],
+      } as any
+
+      expect(
+        ProviderTransform.patchAnthropicThinkingReplayRequest(
+          {
+            ...deepSeekModel,
+            id: ModelID.make(`anthropic/${apiID}`),
+            providerID: ProviderID.make("custom-anthropic-provider"),
+            api: {
+              id: apiID,
+              url: "https://api.example.com/anthropic",
+              npm: "@ai-sdk/anthropic",
+            },
+          },
+          body,
+        ),
+      ).toBe(true)
+
+      expect(body.messages[0].content).toEqual([
+        { type: "thinking", thinking: " " },
+        {
+          type: "tool_use",
+          id: "test",
+          name: "bash",
+          input: { command: "echo hello" },
+        },
+      ])
+    },
+  )
+
+  test("MiMo final Anthropic request body does not duplicate existing thinking", () => {
+    const body = {
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "existing" },
+            {
+              type: "tool_use",
+              id: "test",
+              name: "bash",
+              input: { command: "echo hello" },
+            },
+          ],
+        },
+      ],
+    } as any
+
+    expect(
+      ProviderTransform.patchAnthropicThinkingReplayRequest(
+        {
+          ...deepSeekModel,
+          id: ModelID.make("anthropic/mimo-v2.5-pro"),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: "mimo-v2.5-pro",
+            url: "https://api.example.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        body,
+      ),
+    ).toBe(false)
+
+    expect(body.messages[0].content).toEqual([
+      { type: "thinking", thinking: "existing" },
+      {
+        type: "tool_use",
+        id: "test",
+        name: "bash",
+        input: { command: "echo hello" },
+      },
+    ])
+  })
+
+  test("MiMo final Anthropic request body can be detected from xiaomimimo host", () => {
+    const body = {
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "test", name: "bash", input: {} }],
+        },
+      ],
+    } as any
+
+    expect(
+      ProviderTransform.patchAnthropicThinkingReplayRequest(
+        {
+          ...deepSeekModel,
+          id: ModelID.make("anthropic/custom-model"),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: "custom-model",
+            url: "https://token-plan-sgp.xiaomimimo.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        body,
+      ),
+    ).toBe(true)
+
+    expect(body.messages[0].content[0]).toEqual({ type: "thinking", thinking: " " })
+  })
+
+  test.each([{ content: [] }, { content: "" }, { content: undefined }])(
+    "MiMo final Anthropic request body repairs empty assistant content %p",
+    (input) => {
+    const body = {
+      messages: [
+        input.content === undefined
+          ? { role: "assistant" }
+          : {
+              role: "assistant",
+              content: input.content,
+            },
+      ],
+    } as any
+
+    expect(
+      ProviderTransform.patchAnthropicThinkingReplayRequest(
+        {
+          ...deepSeekModel,
+          id: ModelID.make("anthropic/mimo-v2.5-pro"),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: "mimo-v2.5-pro",
+            url: "https://api.example.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        body,
+      ),
+    ).toBe(true)
+
+    expect(body.messages[0].content).toEqual([{ type: "thinking", thinking: " " }])
+    },
+  )
+
+  test("lookalike final Anthropic request body does not inject unsigned thinking", () => {
+    const body = {
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "test", name: "bash", input: {} }],
+        },
+      ],
+    } as any
+
+    expect(
+      ProviderTransform.patchAnthropicThinkingReplayRequest(
+        {
+          ...deepSeekModel,
+          id: ModelID.make("anthropic/mimowave-7b"),
+          providerID: ProviderID.make("custom-anthropic-provider"),
+          api: {
+            id: "mimowave-7b",
+            url: "https://api.example.com/anthropic",
+            npm: "@ai-sdk/anthropic",
+          },
+        },
+        body,
+      ),
+    ).toBe(false)
+
+    expect(body.messages[0].content).toEqual([{ type: "tool_use", id: "test", name: "bash", input: {} }])
   })
 
   test("Non-DeepSeek providers leave reasoning content unchanged", () => {

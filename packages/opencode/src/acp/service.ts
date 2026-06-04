@@ -68,9 +68,106 @@ export type Interface = {
   readonly setSessionModel: (input: SetSessionModelRequest) => Effect.Effect<SetSessionModelResponse, Error>
   readonly prompt: (input: PromptRequest) => Effect.Effect<PromptResponse, Error>
   readonly cancel: (input: CancelNotification) => Effect.Effect<void, Error>
+  readonly sendSessionUpdate: (params: Parameters<AgentSideConnection["sessionUpdate"]>[0]) => Promise<void>
+  readonly drainUpdates: () => Promise<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ACP/Service") {}
+
+// Per-session sendChain wrapping the connection so updates for one session are
+// serialized in arrival order. Key design choice vs v1.15.5: the wrapped
+// sessionUpdate returns IMMEDIATELY (Promise.resolve) so callers never block
+// on queue depth — only the underlying send is sequenced on the background
+// chain. This avoids the head-of-line hang we hit when callers `await`d the
+// chain itself.
+//
+// Per-session epoch lets us drop the queued tail when a turn boundary changes
+// (user starts a new prompt, or the assistant was aborted). Without that, the
+// previous turn's pending chunks would send AFTER the new turn started and
+// the client would render them inside the wrong message.
+type WrappedConnection<C extends ServiceConnection> = C & {
+  __resetSendChain?: (sessionId: string) => void
+  __drainSendChain?: (sessionId?: string) => Promise<void>
+}
+
+function wrapConnectionWithSendChain<C extends ServiceConnection>(connection: C): WrappedConnection<C> {
+  const original = connection.sessionUpdate.bind(connection)
+  const chains = new Map<string, Promise<void>>()
+  const epochs = new Map<string, number>()
+  let sendSeq = 0
+  let consecutiveFailures = 0
+  const runOriginal = (params: Parameters<typeof original>[0]) =>
+    original(params).then(
+      () => {
+        consecutiveFailures = 0
+      },
+      (error) => {
+        consecutiveFailures++
+        if (consecutiveFailures >= 5) {
+          log.warn("ACP connection may be degraded, repeated send failures", { consecutiveFailures })
+        }
+        log.error("failed to send session update to ACP", { error })
+      },
+    )
+  const wrapped: typeof connection.sessionUpdate = (params) => {
+    const sessionId = (params as { sessionId?: string }).sessionId
+    const update = params.update as Record<string, unknown>
+    if (update.sessionUpdate !== "usage_update") {
+      const seq = ++sendSeq
+      log.info("acp_send", {
+        seq,
+        sessionId,
+        type: update.sessionUpdate,
+        toolCallId: update.toolCallId,
+        status: update.status,
+      })
+    }
+    if (!sessionId) {
+      // No session context — fire in background. Caller still gets a resolved
+      // Promise so awaits never block.
+      void runOriginal(params)
+      return Promise.resolve()
+    }
+    const epoch = epochs.get(sessionId) ?? 0
+    const prev = chains.get(sessionId) ?? Promise.resolve()
+    const next = prev.then(() => {
+      // Drop if the session was reset (abort / new user turn) after enqueue.
+      if ((epochs.get(sessionId) ?? 0) !== epoch) {
+        log.info("acp_send_drop_stale", { sessionId, epoch, type: update.sessionUpdate })
+        return
+      }
+      return runOriginal(params)
+    })
+    chains.set(sessionId, next.catch(() => {}))
+    // CRITICAL: return a resolved Promise. The caller's await must NOT block
+    // on the chain — only ordering of the underlying send matters.
+    return Promise.resolve()
+  }
+  const resetSendChain = (sessionId: string) => {
+    epochs.set(sessionId, (epochs.get(sessionId) ?? 0) + 1)
+    chains.delete(sessionId)
+  }
+  const drainSendChain = async (sessionId?: string) => {
+    if (sessionId) {
+      await (chains.get(sessionId) ?? Promise.resolve())
+      return
+    }
+    await Promise.all(Array.from(chains.values()))
+  }
+  return new Proxy(connection, {
+    get(target, prop, receiver) {
+      if (prop === "sessionUpdate") return wrapped
+      if (prop === "__resetSendChain") return resetSendChain
+      if (prop === "__drainSendChain") return drainSendChain
+      return Reflect.get(target, prop, receiver)
+    },
+  }) as WrappedConnection<C>
+}
+
+export function resetSendChainFor(connection: ServiceConnection | undefined, sessionId: string) {
+  const conn = connection as (ServiceConnection & { __resetSendChain?: (id: string) => void }) | undefined
+  conn?.__resetSendChain?.(sessionId)
+}
 
 export function make(input: {
   sdk: OpencodeClient
@@ -80,12 +177,14 @@ export function make(input: {
   usage?: UsageService.Interface
   eventSubscription?: (subscription: ACPEvent.Subscription) => void
 }): Interface {
+  const wrappedConnection = input.connection ? wrapConnectionWithSendChain(input.connection) : undefined
+  input = { ...input, connection: wrappedConnection, usage: input.usage ?? makeUsageService(input.sdk) }
   const session = input.session ?? makeSessionService()
   const directoryService = input.directory ?? makeDirectoryService(input.sdk)
   const registeredMcp = new Map<string, Set<string>>()
   const sessionSnapshots = new Map<string, Directory.Snapshot>()
   const events = input.connection
-    ? ACPEvent.start({ sdk: input.sdk, connection: input.connection, session })
+    ? ACPEvent.start({ sdk: input.sdk, connection: input.connection, session, usage: input.usage })
     : undefined
   if (events) input.eventSubscription?.(events)
 
@@ -330,23 +429,33 @@ export function make(input: {
     }
   })
 
-  const closeSession = Effect.fn("ACP.closeSession")(function* (params: CloseSessionRequest) {
-    const removed = yield* session.remove(params.sessionId)
-    registeredMcp.delete(params.sessionId)
-    sessionSnapshots.delete(params.sessionId)
-    if (!removed) return {}
-
+  const abortBackingSession = Effect.fn("ACP.abortBackingSession")(function* (current: ACPSession.Info) {
     yield* request(
-      () => input.sdk.session.abort({ directory: removed.cwd, sessionID: params.sessionId }, { throwOnError: true }),
+      () => input.sdk.session.abort({ directory: current.cwd, sessionID: current.id }, { throwOnError: true }),
       "session",
     ).pipe(
       Effect.catch((error) =>
         Effect.sync(() => {
-          log.error("failed to abort session while closing ACP session", { error, sessionID: params.sessionId })
+          log.error("failed to abort ACP backing session", { error, sessionID: current.id })
         }),
       ),
     )
+  })
+
+  const closeSession = Effect.fn("ACP.closeSession")(function* (params: CloseSessionRequest) {
+    const removed = yield* session.remove(params.sessionId)
+    registeredMcp.delete(params.sessionId)
+    sessionSnapshots.delete(params.sessionId)
+    events?.forgetSession(params.sessionId)
+    if (!removed) return {}
+
+    yield* abortBackingSession(removed)
     return {}
+  })
+
+  const cancel = Effect.fn("ACP.cancel")(function* (params: CancelNotification) {
+    const current = yield* session.get(params.sessionId)
+    yield* abortBackingSession(current)
   })
 
   const forkSession = Effect.fn("ACP.forkSession")(function* (params: ForkSessionRequest) {
@@ -464,15 +573,27 @@ export function make(input: {
     const current = yield* session.get(params.sessionId)
     const snapshot = yield* configSnapshot(current)
     const selected = yield* parseSelectedModel(snapshot, params.modelId)
-    yield* session
-      .setVariant(
-        params.sessionId,
-        Directory.variants(snapshot, selected.model)
-          ? (selected.variant ?? selectVariant(snapshot, selected.model))
-          : undefined,
-      )
+    const variantsMap = Directory.variants(snapshot, selected.model)
+    const variant = variantsMap ? (selected.variant ?? selectVariant(snapshot, selected.model)) : undefined
+    const state = yield* session
+      .setVariant(params.sessionId, variant)
       .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
-    return {}
+
+    yield* broadcastConfigOptions(input.connection, params.sessionId, snapshot, {
+      model: state.model ?? selected.model,
+      variant: state.variant,
+      modeId: state.modeId,
+    })
+
+    return {
+      _meta: {
+        opencode: {
+          modelId: `${selected.model.providerID}/${selected.model.modelID}`,
+          variant: variant ?? null,
+          availableVariants: variantsMap ? Object.keys(variantsMap) : [],
+        },
+      },
+    }
   })
 
   return {
@@ -499,6 +620,8 @@ export function make(input: {
       const parts = promptContentToParts(params.prompt)
       const command = detectSlashCommand(parts)
 
+      events?.resetReconciliation()
+
       if (!command) {
         const response = yield* request(
           () =>
@@ -518,6 +641,7 @@ export function make(input: {
             ),
           "session",
         )
+        if (events) yield* Effect.promise(() => events.reconcileAssistantMessage(current.id, current.cwd))
         yield* sendUsageUpdate(input.usage, input.sdk, input.connection, current.id, current.cwd)
         return promptResponse(response.info, params.messageId)
       }
@@ -540,6 +664,7 @@ export function make(input: {
             ),
           "session",
         )
+        if (events) yield* Effect.promise(() => events.reconcileAssistantMessage(current.id, current.cwd))
         yield* sendUsageUpdate(input.usage, input.sdk, input.connection, current.id, current.cwd)
         return promptResponse(response.info, params.messageId)
       }
@@ -560,12 +685,19 @@ export function make(input: {
         )
       }
 
+      if (events) yield* Effect.promise(() => events.reconcileAssistantMessage(current.id, current.cwd))
       yield* sendUsageUpdate(input.usage, input.sdk, input.connection, current.id, current.cwd)
       return promptResponse(undefined, params.messageId)
     }),
-    cancel: Effect.fn("ACP.cancel")(function* (_input: CancelNotification) {
-      return yield* new ACPError.UnsupportedOperationError({ method: "session/cancel" })
-    }),
+    cancel,
+    sendSessionUpdate: async (params) => {
+      if (!input.connection) return
+      await input.connection.sessionUpdate(params)
+    },
+    drainUpdates: async () => {
+      const conn = input.connection as (ServiceConnection & { __drainSendChain?: () => Promise<void> }) | undefined
+      if (conn?.__drainSendChain) await conn.__drainSendChain()
+    },
   }
 }
 
@@ -647,15 +779,17 @@ function makeUsageService(sdk: OpencodeClient) {
     })
     if (!size) return
 
+    const used = params.override?.used ?? message.tokens.input + message.tokens.cache.read
+    const costAmount = params.override?.cost ?? UsageService.totalSessionCost(messages)
     yield* Effect.promise(() =>
       params.connection
         .sessionUpdate({
           sessionId: params.sessionID,
           update: {
             sessionUpdate: "usage_update",
-            used: message.tokens.input + message.tokens.cache.read,
+            used,
             size,
-            cost: { amount: UsageService.totalSessionCost(messages), currency: "USD" },
+            cost: { amount: costAmount, currency: "USD" },
           },
         })
         .catch((error) => {
@@ -821,10 +955,13 @@ function detectSlashCommand(parts: ReturnType<typeof promptContentToParts>) {
   return { name, args: rest.join(" ").trim() }
 }
 
-function promptResponse(info: AssistantInfo, messageId: string | null | undefined): PromptResponse {
+function promptResponse(_info: AssistantInfo, messageId: string | null | undefined): PromptResponse {
+  // Usage is delivered through sessionUpdate('usage_update') events
+  // (including mid-prompt step-finish) — the client relies on the stream
+  // rather than this synchronous tail field, which can race with the
+  // sendChain.
   return {
     stopReason: "end_turn",
-    ...(info ? { usage: UsageService.buildUsage(info) } : {}),
     ...(messageId ? { userMessageId: messageId } : {}),
     _meta: {},
   }
@@ -883,6 +1020,26 @@ function parseSelectedModel(snapshot: Directory.Snapshot, modelId: string) {
       modelID: model.id,
     },
     variant: selected.variant,
+  })
+}
+
+function broadcastConfigOptions(
+  connection: Pick<AgentSideConnection, "sessionUpdate"> | undefined,
+  sessionId: string,
+  snapshot: Directory.Snapshot,
+  state: ConfigState,
+) {
+  if (!connection) return Effect.void
+  return Effect.sync(() => {
+    setTimeout(() => {
+      void connection.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: configOptions(snapshot, state),
+        },
+      })
+    }, 0)
   })
 }
 

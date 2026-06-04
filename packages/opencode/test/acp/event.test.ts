@@ -107,7 +107,7 @@ function createHarness(messages: Record<string, SessionMessageResponse> = {}) {
     },
   } satisfies Pick<AgentSideConnection, "sessionUpdate">
   const session = makeSessionService()
-  const subscription = new ACPEvent.Subscription({ sdk, connection, session })
+  const subscription = new ACPEvent.Subscription({ sdk, connection, session, throttleToolUpdates: false })
 
   return { calls, connection, events, sdk, session, subscription, updates }
 }
@@ -486,6 +486,9 @@ describe("acp event routing", () => {
     })
 
     await Effect.runPromise(service.loadSession({ cwd: "/workspace", sessionId: "ses_loaded", mcpServers: [] }))
+    // sessionUpdate is wrapped by a per-session sendChain that fires in the
+    // background — drain it before asserting on the recorded payloads.
+    await service.drainUpdates()
 
     expect(toolUpdates(updates).map((item) => item.update.toolCallId)).toEqual([
       "call_slow",
