@@ -135,13 +135,19 @@ export function toLLMEvents(
       })
 
     case "text-delta":
-      return Effect.succeed([
-        LLMEvent.textDelta({
-          id: currentTextID(state, event.id),
-          text: event.text,
-          providerMetadata: providerMetadata(event.providerMetadata),
-        }),
-      ])
+      return Effect.sync(() => {
+        // Check before currentTextID() which mutates state
+        const started = state.currentTextID === undefined
+        const id = currentTextID(state, event.id)
+        return [
+          ...(started ? [LLMEvent.textStart({ id, providerMetadata: providerMetadata(event.providerMetadata) })] : []),
+          LLMEvent.textDelta({
+            id,
+            text: event.text,
+            providerMetadata: providerMetadata(event.providerMetadata),
+          }),
+        ]
+      })
 
     case "text-end":
       return Effect.sync(() => {
@@ -167,13 +173,21 @@ export function toLLMEvents(
       })
 
     case "reasoning-delta":
-      return Effect.succeed([
-        LLMEvent.reasoningDelta({
-          id: currentReasoningID(state, event.id),
-          text: event.text,
-          providerMetadata: providerMetadata(event.providerMetadata),
-        }),
-      ])
+      return Effect.sync(() => {
+        // Check before currentReasoningID() which mutates state
+        const started = state.currentReasoningID === undefined
+        const id = currentReasoningID(state, event.id)
+        return [
+          ...(started
+            ? [LLMEvent.reasoningStart({ id, providerMetadata: providerMetadata(event.providerMetadata) })]
+            : []),
+          LLMEvent.reasoningDelta({
+            id,
+            text: event.text,
+            providerMetadata: providerMetadata(event.providerMetadata),
+          }),
+        ]
+      })
 
     case "reasoning-end":
       return Effect.sync(() => {

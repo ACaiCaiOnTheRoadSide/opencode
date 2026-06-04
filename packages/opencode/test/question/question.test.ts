@@ -27,7 +27,8 @@ const askEffect = Effect.fn("QuestionTest.ask")(function* (input: {
   tool?: Question.Tool
 }) {
   const question = yield* Question.Service
-  return yield* question.ask(input)
+  const result = yield* question.ask(input)
+  return yield* result.promise
 })
 
 const listEffect = Question.Service.use((svc) => svc.list())

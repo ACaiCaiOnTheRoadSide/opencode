@@ -9,10 +9,14 @@ import type {
   SessionMessageResponse,
   ToolPart,
 } from "@opencode-ai/sdk/v2"
-import { Effect } from "effect"
+import { Effect, Result, Schema } from "effect"
 import { ACPSession } from "./session"
 import { ACPPermission } from "./permission"
+import { ACPQuestion } from "./question-handler"
+import { UsageService } from "./usage"
+import { resetSendChainFor } from "./service"
 import { partsToContentChunks, type ReplayPart } from "./content"
+import { Todo } from "@/session/todo"
 import {
   duplicateRunningToolUpdate,
   errorToolUpdate,
@@ -22,7 +26,15 @@ import {
   completedToolUpdate,
 } from "./tool"
 
+const decodeTodos = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Array(Todo.Info)))
+
+type PlanEntryStatus = "pending" | "in_progress" | "completed"
+
 const log = Log.create({ service: "acp-event" })
+
+// Cap running-state tool updates so streaming tools (bash stdout, agent
+// reasoning) don't flood the client with one update per chunk.
+const TOOL_UPDATE_THROTTLE_MS = 1000
 
 type Connection = Pick<AgentSideConnection, "sessionUpdate"> &
   Partial<Pick<AgentSideConnection, "requestPermission" | "writeTextFile">>
@@ -33,7 +45,15 @@ type GlobalEventStream = {
   stream: AsyncIterable<GlobalEventEnvelope>
 }
 
-export function start(input: { sdk: OpencodeClient; connection: Connection; session: ACPSession.Interface }) {
+export function start(input: {
+  sdk: OpencodeClient
+  connection: Connection
+  session: ACPSession.Interface
+  usage?: UsageService.Interface
+  // Defaults to true. Tests / harnesses that want every event forwarded
+  // verbatim can opt out.
+  throttleToolUpdates?: boolean
+}) {
   const subscription = new Subscription(input)
   subscription.start()
   return subscription
@@ -43,7 +63,19 @@ export class Subscription {
   private readonly abort = new AbortController()
   private readonly shellSnapshots = new Map<string, string>()
   private readonly toolStarts = new Set<string>()
+  // Track per-session compaction lifecycle so the same status isn't double-sent.
+  private readonly compactionStatus = new Map<string, "started" | "ended">()
+  // Dedup step-finish events so the same part doesn't trigger duplicate usage_updates.
+  private readonly sentStepFinishParts = new Set<string>()
+  // Chars already delivered per part via delta events, for post-prompt reconciliation.
+  private readonly sentDeltaChars = new Map<string, number>()
+  // Parts already reconciled after prompt() returned — delta handler must skip them
+  // so the tail isn't double-sent if a late SSE event lands.
+  private readonly reconciledParts = new Set<string>()
+  // Last in-progress send timestamp per callID for throttling.
+  private readonly toolCallLastSent = new Map<string, number>()
   private readonly permission: ACPPermission.Handler
+  private readonly question: ACPQuestion.Handler
   private started = false
 
   constructor(
@@ -51,9 +83,12 @@ export class Subscription {
       sdk: OpencodeClient
       connection: Connection
       session: ACPSession.Interface
+      usage?: UsageService.Interface
+      throttleToolUpdates?: boolean
     },
   ) {
     this.permission = new ACPPermission.Handler(input)
+    this.question = new ACPQuestion.Handler(input)
   }
 
   start() {
@@ -69,15 +104,149 @@ export class Subscription {
     this.abort.abort()
   }
 
+  // Drop per-session bookkeeping for a closed session so long-lived processes
+  // don't accumulate dead entries across many open/close cycles. Only the
+  // sessionID-keyed maps need this hook — toolCallLastSent / sentStepFinishParts
+  // / toolStarts / shellSnapshots are callID/partID-keyed and already cleaned
+  // up at terminal tool state (handleToolPart completed/error → clearTool +
+  // cleanupToolThrottle).
+  forgetSession(sessionID: string) {
+    this.compactionStatus.delete(sessionID)
+    resetSendChainFor(this.input.connection, sessionID)
+  }
+
   async handle(event: Event) {
     switch (event.type) {
       case "permission.asked":
         this.permission.handle(event)
         return
+      case "question.asked":
+        this.question.handle(event)
+        return
+      case "message.updated":
+        return this.handleMessageUpdated(event)
       case "message.part.updated":
         return this.handlePartUpdated(event)
       case "message.part.delta":
         return this.handlePartDelta(event)
+      case "session.next.compaction.started":
+        return this.sendCompactionUpdate(event.properties.sessionID, "started", event.properties.reason)
+      case "session.next.compaction.ended":
+        return this.sendCompactionUpdate(event.properties.sessionID, "ended")
+      case "session.compacted":
+        return this.sendCompactionUpdate(event.properties.sessionID, "ended")
+      case "session.status":
+        return this.handleSessionStatus(event)
+    }
+  }
+
+  private async sendCompactionUpdate(sessionId: string, status: "started" | "ended", reason?: "auto" | "manual") {
+    if (this.compactionStatus.get(sessionId) === status) return
+    this.compactionStatus.set(sessionId, status)
+    // ACP sessionUpdate type `compact_status` is a MonkeyCode extension — cast
+    // through any since the upstream ACP SDK doesn't declare it.
+    await this.input.connection.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: "compact_status",
+        status,
+        ...(reason ? { reason } : {}),
+      } as any,
+    })
+  }
+
+  private async handleMessageUpdated(event: Extract<Event, { type: "message.updated" }>) {
+    const info = event.properties.info as {
+      role?: string
+      sessionID: string
+      error?: { data?: { aborted?: boolean } }
+    }
+    const sessionId = info.sessionID
+    // ONLY drop the queued tail when the assistant turn was aborted by the
+    // user. We deliberately do NOT reset on plain new-user-message arrival
+    // because that path also drops the legitimate trailing chunks of the
+    // just-completed turn — users saw the previous reply truncated.
+    //
+    // On a normal turn end the sendChain drains naturally; the new turn's
+    // chunks queue behind, the underlying ACP message-ids keep them in the
+    // correct bubble on the client side.
+    if (info.role === "assistant" && info.error?.data?.aborted === true) {
+      resetSendChainFor(this.input.connection, sessionId)
+    }
+  }
+
+  private async handleSessionStatus(event: Extract<Event, { type: "session.status" }>) {
+    const status = event.properties.status
+    if (status.type !== "retry") return
+    // `llm_call_retry` is also a MonkeyCode extension.
+    await this.input.connection.sessionUpdate({
+      sessionId: event.properties.sessionID,
+      update: {
+        sessionUpdate: "llm_call_retry",
+        status: "retrying",
+        message: status.message,
+        attempt: status.attempt,
+        next: status.next,
+        ...(status.action ? { action: status.action } : {}),
+      } as any,
+    })
+  }
+
+  // Called by service.ts prompt() right before invoking the SDK so stale
+  // dedup state from the previous turn doesn't suppress this turn's chunks.
+  resetReconciliation() {
+    this.reconciledParts.clear()
+    this.sentDeltaChars.clear()
+    this.sentStepFinishParts.clear()
+  }
+
+  // Called by service.ts prompt() after the SDK call returns. Fetches the
+  // finalized assistant message and emits any text/reasoning tail the SSE
+  // delta stream didn't deliver in time — without this the client sees the
+  // last reply truncated.
+  async reconcileAssistantMessage(sessionId: string, directory: string) {
+    const messages = await this.input.sdk.session
+      .messages({ sessionID: sessionId, directory }, { throwOnError: true })
+      .then((x) => x.data)
+      .catch((error: unknown) => {
+        log.error("failed to fetch messages for reconciliation", { error })
+        return undefined
+      })
+    if (!messages) return
+
+    const lastAssistant = messages.findLast((m) => m.info.role === "assistant")
+    if (!lastAssistant) return
+
+    for (const part of lastAssistant.parts) {
+      if (part.type === "text" && part.text) {
+        this.reconciledParts.add(part.id)
+        const sent = this.sentDeltaChars.get(part.id) ?? 0
+        this.sentDeltaChars.delete(part.id)
+        if (sent < part.text.length) {
+          await this.input.connection.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: lastAssistant.info.id,
+              content: { type: "text", text: part.text.substring(sent) },
+            },
+          })
+        }
+      } else if (part.type === "reasoning" && part.text) {
+        this.reconciledParts.add(part.id)
+        const sent = this.sentDeltaChars.get(part.id) ?? 0
+        this.sentDeltaChars.delete(part.id)
+        if (sent < part.text.length) {
+          await this.input.connection.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              messageId: lastAssistant.info.id,
+              content: { type: "text", text: part.text.substring(sent) },
+            },
+          })
+        }
+      }
     }
   }
 
@@ -136,6 +305,7 @@ export class Subscription {
   private async handlePartUpdated(event: EventMessagePartUpdated) {
     const part = event.properties.part
     const sessionId = part.sessionID || event.properties.sessionID
+    log.info("message part updated", { sessionID: sessionId, partType: part.type, partID: part.id })
     const session = await Effect.runPromise(this.input.session.tryGet(sessionId))
     if (!session) return
 
@@ -151,9 +321,35 @@ export class Subscription {
         metadata: "metadata" in part ? part.metadata : undefined,
       }),
     )
+    if (part.type === "compaction") {
+      await this.sendCompactionUpdate(session.id, "started", part.auto ? "auto" : "manual")
+      return
+    }
+    if (part.type === "step-finish") {
+      await this.handleStepFinish(session.id, session.cwd, part)
+      return
+    }
     if (part.type === "tool") {
       await this.handleToolPart(session.id, part)
     }
+  }
+
+  private async handleStepFinish(sessionId: string, directory: string, part: Extract<Part, { type: "step-finish" }>) {
+    if (!this.input.usage) return
+    if (part.reason !== "tool-calls") return
+    if (this.sentStepFinishParts.has(part.id)) return
+    this.sentStepFinishParts.add(part.id)
+    await Effect.runPromise(
+      this.input.usage.sendUpdate({
+        connection: this.input.connection,
+        sessionID: sessionId,
+        directory,
+        override: {
+          used: part.tokens.input + part.tokens.cache.read,
+          cost: part.cost,
+        },
+      }),
+    ).catch((error: unknown) => log.error("step-finish usage_update failed", { error }))
   }
 
   private async handlePartDelta(event: EventMessagePartDelta) {
@@ -173,6 +369,8 @@ export class Subscription {
         ? known
         : await this.fetchPartMetadata(session.id, session.cwd, props.messageID, props.partID)
     if (metadata?.role !== "assistant") return
+    // Skip late SSE chunks for parts already reconciled at prompt return.
+    if (this.reconciledParts.has(props.partID)) return
     if (metadata.partType === "text" && props.field === "text" && metadata.ignored !== true) {
       await this.input.connection.sessionUpdate({
         sessionId: session.id,
@@ -185,6 +383,7 @@ export class Subscription {
           },
         },
       })
+      this.sentDeltaChars.set(props.partID, (this.sentDeltaChars.get(props.partID) ?? 0) + props.delta.length)
       return
     }
 
@@ -200,6 +399,7 @@ export class Subscription {
           },
         },
       })
+      this.sentDeltaChars.set(props.partID, (this.sentDeltaChars.get(props.partID) ?? 0) + props.delta.length)
     }
   }
 
@@ -240,6 +440,38 @@ export class Subscription {
     )
   }
 
+  private shouldThrottleToolUpdate(callID: string): boolean {
+    if (this.input.throttleToolUpdates === false) return false
+    const now = Date.now()
+    const last = this.toolCallLastSent.get(callID)
+    if (last !== undefined && now - last < TOOL_UPDATE_THROTTLE_MS) return true
+    this.toolCallLastSent.set(callID, now)
+    return false
+  }
+
+  private cleanupToolThrottle(callID: string) {
+    this.toolCallLastSent.delete(callID)
+  }
+
+  private async sendPlanUpdate(sessionId: string, output: string) {
+    const parsed = decodeTodos(output)
+    if (!Result.isSuccess(parsed)) {
+      log.error("failed to parse todo output for plan update", { error: parsed.failure })
+      return
+    }
+    await this.input.connection.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: "plan",
+        entries: parsed.success.map((todo) => ({
+          priority: "medium",
+          status: (todo.status === "cancelled" ? "completed" : todo.status) as PlanEntryStatus,
+          content: todo.content,
+        })),
+      },
+    })
+  }
+
   private async handleToolPart(sessionId: string, part: ToolPart) {
     await this.toolStart(sessionId, part)
 
@@ -249,11 +481,16 @@ export class Subscription {
         return
 
       case "running":
+        if (this.shouldThrottleToolUpdate(part.callID)) return
         await this.runningTool(sessionId, part)
         return
 
       case "completed":
+        this.cleanupToolThrottle(part.callID)
         this.clearTool(part.callID)
+        if (part.tool === "todowrite") {
+          await this.sendPlanUpdate(sessionId, part.state.output)
+        }
         await this.input.connection.sessionUpdate({
           sessionId,
           update: {
@@ -268,6 +505,7 @@ export class Subscription {
         return
 
       case "error":
+        this.cleanupToolThrottle(part.callID)
         this.clearTool(part.callID)
         await this.input.connection.sessionUpdate({
           sessionId,

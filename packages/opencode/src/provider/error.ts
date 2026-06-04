@@ -169,6 +169,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
       }
     case "server_is_overloaded":
     case "server_error":
+    case "stream_read_error":
       return {
         type: "api_error",
         message: typeof body?.error?.message === "string" ? body?.error?.message : "Server error.",

@@ -61,6 +61,86 @@ function sdkKey(npm: string): string | undefined {
   return undefined
 }
 
+function isAnthropicSDK(model: Provider.Model) {
+  return model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic"
+}
+
+function isXiaomiMimoModel(id: string) {
+  const lower = id.trim().toLowerCase()
+  const leaf = lower.split("/").at(-1) ?? lower
+  return (
+    leaf.startsWith("mimo-") ||
+    leaf.startsWith("mimo_") ||
+    leaf.startsWith("xiaomi-mimo-") ||
+    leaf.startsWith("xiaomi_mimo_") ||
+    lower.includes("/mimo-") ||
+    lower.includes("/xiaomi-mimo-")
+  )
+}
+
+function isKimiModel(id: string) {
+  const lower = id.trim().toLowerCase()
+  const leaf = lower.split("/").at(-1) ?? lower
+  return leaf.startsWith("kimi-") || leaf.startsWith("kimi_") || lower.includes("/kimi-")
+}
+
+function isStrictThinkingReplayHost(url: string) {
+  if (!URL.canParse(url)) return false
+  const host = new URL(url).hostname.toLowerCase()
+  return (
+    host === "mimo.com" ||
+    host.endsWith(".mimo.com") ||
+    host === "xiaomimimo.com" ||
+    host.endsWith(".xiaomimimo.com")
+  )
+}
+
+function isStrictThinkingReplayModel(model: Provider.Model, url?: string) {
+  if (!isAnthropicSDK(model)) return false
+  const ids = [model.api.id, model.id]
+  if (ids.some((id) => id.toLowerCase().includes("deepseek"))) return true
+  if (ids.some(isXiaomiMimoModel)) return true
+  if (ids.some(isKimiModel)) return true
+  return isStrictThinkingReplayHost(model.api.url) || (url !== undefined && isStrictThinkingReplayHost(url))
+}
+
+export function patchAnthropicThinkingReplayRequest(model: Provider.Model, body: unknown, url?: string) {
+  if (!isStrictThinkingReplayModel(model, url)) return false
+  if (body === null || typeof body !== "object") return false
+  if (!("messages" in body) || !Array.isArray(body.messages)) return false
+
+  const messages = body.messages as Array<unknown>
+  const patched = messages.map((message) => {
+    if (message === null || typeof message !== "object") return message
+    if (!("role" in message) || message.role !== "assistant") return message
+    if (!("content" in message) || message.content === "")
+      return { ...message, content: [{ type: "thinking", thinking: " " }] }
+    if (!Array.isArray(message.content)) return message
+    if (message.content.length === 0) return { ...message, content: [{ type: "thinking", thinking: " " }] }
+    if (!message.content.some((part) => part && typeof part === "object" && "type" in part && part.type === "tool_use"))
+      return message
+    if (
+      message.content.some(
+        (part) =>
+          part &&
+          typeof part === "object" &&
+          "type" in part &&
+          (part.type === "thinking" || part.type === "redacted_thinking"),
+      )
+    ) {
+      return message
+    }
+    return {
+      ...message,
+      content: [{ type: "thinking", thinking: " " }, ...message.content],
+    }
+  })
+
+  if (messages.every((message, index) => message === patched[index])) return false
+  body.messages = patched
+  return true
+}
+
 // TODO: fix this stupid inefficient dogshit function
 function normalizeMessages(
   msgs: ModelMessage[],
@@ -215,6 +295,35 @@ function normalizeMessages(
     })
   }
 
+  if (["@ai-sdk/anthropic", "@ai-sdk/google-vertex/anthropic"].includes(model.api.npm)) {
+    // Anthropic rejects assistant turns where tool_use blocks are followed by non-tool
+    // content, e.g. [tool_use, tool_use, text], with:
+    // `tool_use` ids were found without `tool_result` blocks immediately after...
+    //
+    // Reorder that invalid shape into [text] + [tool_use, tool_use]. Consecutive
+    // assistant messages are later merged by the provider/SDK, so preserving the
+    // original [tool_use...] then [text] order still produces the invalid payload.
+    msgs = msgs.flatMap((msg) => {
+      if (msg.role !== "assistant" || !Array.isArray(msg.content)) return [msg]
+
+      const parts = msg.content
+      const first = parts.findIndex((part) => part.type === "tool-call")
+      if (first === -1) return [msg]
+      if (!parts.slice(first).some((part) => part.type !== "tool-call")) return [msg]
+      return [
+        { ...msg, content: parts.filter((part) => part.type !== "tool-call") },
+        { ...msg, content: parts.filter((part) => part.type === "tool-call") },
+      ]
+    })
+  }
+  if (isStrictThinkingReplayModel(model)) {
+    msgs = msgs.map((msg) => {
+      if (msg.role !== "assistant" || !Array.isArray(msg.content)) return msg
+      if (!msg.content.some((part) => part.type === "tool-call")) return msg
+      if (msg.content.some((part) => part.type === "reasoning" && part.text.trim().length > 0)) return msg
+      return { ...msg, content: [{ type: "reasoning", text: " " }, ...msg.content] }
+    })
+  }
   if (
     model.providerID === "mistral" ||
     model.api.id.toLowerCase().includes("mistral") ||
@@ -286,13 +395,15 @@ function normalizeMessages(
   if (
     typeof model.capabilities.interleaved === "object" &&
     model.capabilities.interleaved.field &&
-    model.api.npm !== "@openrouter/ai-sdk-provider"
+    model.api.npm !== "@openrouter/ai-sdk-provider" &&
+    !isStrictThinkingReplayModel(model)
   ) {
     const field = model.capabilities.interleaved.field
     return msgs.map((msg) => {
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
         const reasoningParts = msg.content.filter((part: any) => part.type === "reasoning")
         const reasoningText = reasoningParts.map((part: any) => part.text).join("")
+        const existingField = msg.providerOptions?.openaiCompatible?.[field]
 
         // Filter out reasoning parts from content
         const filteredContent = msg.content.filter((part: any) => part.type !== "reasoning")
@@ -307,7 +418,7 @@ function normalizeMessages(
             ...msg.providerOptions,
             openaiCompatible: {
               ...msg.providerOptions?.openaiCompatible,
-              [field]: reasoningText,
+              [field]: reasoningText || existingField || "",
             },
           },
         }

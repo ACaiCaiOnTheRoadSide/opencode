@@ -59,6 +59,7 @@ export function toToolKind(toolName: string): ToolKind {
       return "search"
 
     case "read":
+    case "list":
       return "read"
 
     case "task":
@@ -81,6 +82,7 @@ export function toLocations(toolName: string, input: ToolInput): ToolCallLocatio
     case "external_directory":
       return locationFrom(input.filePath ?? input.filepath, input.parentDir, input.directories)
 
+    case "list":
     case "grep":
     case "glob":
     case "context":

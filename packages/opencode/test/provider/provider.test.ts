@@ -244,10 +244,18 @@ it.instance(
     const providers = yield* list
     const provider = providers[ProviderV2.ID.make("custom-provider")]
     expect(provider.models["deepseek-r1"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2-omni"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2.5-pro"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2-flash"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2-pro"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
+    expect(provider.models["mimo-v2.5"].capabilities.interleaved).toEqual({ field: "reasoning_content" })
     expect(provider.models["deepseek-details"].capabilities.interleaved).toEqual({ field: "reasoning_details" })
     expect(provider.models["custom-model"].capabilities.interleaved).toBe(false)
     expect(
       providers[ProviderV2.ID.make("custom-anthropic-provider")].models["deepseek-r1"].capabilities.interleaved,
+    ).toBe(false)
+    expect(
+      providers[ProviderV2.ID.make("custom-anthropic-provider")].models["mimo-v2.5-pro"].capabilities.interleaved,
     ).toBe(false)
   }),
   {
@@ -260,6 +268,11 @@ it.instance(
           models: {
             "deepseek-r1": { name: "DeepSeek R1" },
             "deepseek-details": { name: "DeepSeek Details", interleaved: { field: "reasoning_details" } },
+            "mimo-v2-omni": { name: "MiMo V2 Omni" },
+            "mimo-v2.5-pro": { name: "MiMo V2.5 Pro" },
+            "mimo-v2-flash": { name: "MiMo V2 Flash" },
+            "mimo-v2-pro": { name: "MiMo V2 Pro" },
+            "mimo-v2.5": { name: "MiMo V2.5" },
             "custom-model": { name: "Custom Model" },
           },
           options: { apiKey: "custom-key" },
@@ -268,7 +281,10 @@ it.instance(
           name: "Custom Anthropic Provider",
           npm: "@ai-sdk/anthropic",
           api: "https://api.custom.com/v1",
-          models: { "deepseek-r1": { name: "DeepSeek R1" } },
+          models: {
+            "deepseek-r1": { name: "DeepSeek R1" },
+            "mimo-v2.5-pro": { name: "MiMo V2.5 Pro" },
+          },
           options: { apiKey: "custom-key" },
         },
       },
@@ -914,6 +930,35 @@ it.instance(
           npm: "@ai-sdk/openai-compatible",
           env: [],
           models: { model: { name: "Model", limit: { context: 4000, output: 1000 } } },
+          options: { apiKey: "test" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "custom openai-compatible Kimi model defaults to reasoning_content interleaved",
+  Effect.gen(function* () {
+    const providers = yield* list
+    expect(providers[ProviderV2.ID.make("moonshot")].models["kimi-k2.5"].capabilities.interleaved).toEqual({
+      field: "reasoning_content",
+    })
+    expect(providers[ProviderV2.ID.make("moonshot")].models["moonshotai/kimi-k2.6"].capabilities.interleaved).toEqual({
+      field: "reasoning_content",
+    })
+  }),
+  {
+    config: {
+      provider: {
+        moonshot: {
+          name: "Moonshot",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: {
+            "kimi-k2.5": { name: "Kimi K2.5", reasoning: true },
+            "moonshotai/kimi-k2.6": { name: "Kimi K2.6", reasoning: true },
+          },
           options: { apiKey: "test" },
         },
       },

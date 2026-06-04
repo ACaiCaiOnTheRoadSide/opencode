@@ -57,6 +57,7 @@ export interface Interface {
     readonly connection: UsageConnection
     readonly sessionID: string
     readonly directory: string
+    readonly override?: { readonly used: number; readonly cost: number }
   }) => Effect.Effect<void>
 }
 
@@ -181,6 +182,7 @@ export const layer = Layer.effect(
       readonly connection: UsageConnection
       readonly sessionID: string
       readonly directory: string
+      readonly override?: { readonly used: number; readonly cost: number }
     }) {
       const messages = yield* messageLoader.messages({ sessionID: input.sessionID, directory: input.directory }).pipe(
         Effect.catch((error) =>
@@ -203,20 +205,22 @@ export const layer = Layer.effect(
       })
       if (!size) return
 
+      const used = input.override?.used ?? message.tokens.input + message.tokens.cache.read
+      const costAmount = input.override?.cost ?? totalSessionCost(messages)
+      const update = {
+        sessionId: input.sessionID,
+        update: {
+          sessionUpdate: "usage_update" as const,
+          used,
+          size,
+          cost: { amount: costAmount, currency: "USD" as const },
+        },
+      }
+      log.info("sending usage_update to acp client", update)
       yield* Effect.promise(() =>
-        input.connection
-          .sessionUpdate({
-            sessionId: input.sessionID,
-            update: {
-              sessionUpdate: "usage_update",
-              used: message.tokens.input + message.tokens.cache.read,
-              size,
-              cost: { amount: totalSessionCost(messages), currency: "USD" },
-            },
-          })
-          .catch((error) => {
-            log.error("failed to send usage update", { error })
-          }),
+        input.connection.sessionUpdate(update).catch((error) => {
+          log.error("failed to send usage update", { error })
+        }),
       )
     })
 

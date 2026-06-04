@@ -3,6 +3,7 @@ import DESCRIPTION from "./task.txt"
 import { ToolJsonSchema } from "./json-schema"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { BackgroundJob } from "@/background/job"
+import { EventV2Bridge } from "@/event-v2-bridge"
 import { Session } from "@/session/session"
 import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
@@ -10,10 +11,11 @@ import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { Cause, Effect, Exit, Option, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
+import { errorMessage } from "@/util/error"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -77,11 +79,17 @@ function renderOutput(input: {
   ].join("\n")
 }
 
+function errorText(error: unknown) {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
 export const TaskTool = Tool.define(
   id,
   Effect.gen(function* () {
     const agent = yield* Agent.Service
     const background = yield* BackgroundJob.Service
+    const events = yield* EventV2Bridge.Service
     const config = yield* Config.Service
     const sessions = yield* Session.Service
     const scope = yield* Scope.Scope
@@ -170,10 +178,10 @@ export const TaskTool = Tool.define(
       const ops = ctx.extra?.promptOps as TaskPromptOps
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
 
-      const runTask = Effect.fn("TaskTool.runTask")(function* () {
+      const runTask = Effect.fn("TaskTool.runTask")(function* (mid = MessageID.ascending()) {
         const parts = yield* ops.resolvePromptParts(params.prompt)
         const result = yield* ops.prompt({
-          messageID: MessageID.ascending(),
+          messageID: mid,
           sessionID: nextSession.id,
           model: {
             modelID: model.modelID,
@@ -188,6 +196,16 @@ export const TaskTool = Tool.define(
           },
           parts,
         })
+
+        // Propagate any error stored on the last assistant message — otherwise
+        // a failed subagent run completes silently and the parent has no idea.
+        const latest = yield* sessions
+          .findMessage(nextSession.id, (msg) => msg.info.role === "assistant")
+          .pipe(Effect.orDie)
+        const error =
+          Option.isSome(latest) && latest.value.info.role === "assistant" ? latest.value.info.error : undefined
+        if (error) throw new Error(errorMessage(error))
+
         return result.parts.findLast((item) => item.type === "text")?.text ?? ""
       })
 
@@ -196,28 +214,27 @@ export const TaskTool = Tool.define(
         text: string,
       ) {
         const currentParent = yield* sessions.get(ctx.sessionID)
-        yield* ops
-          .prompt({
-            sessionID: ctx.sessionID,
-            agent: currentParent.agent ?? ctx.agent,
-            variant,
-            parts: [
-              {
-                type: "text",
-                synthetic: true,
-                text: renderOutput({
-                  sessionID: nextSession.id,
-                  state,
-                  summary:
-                    state === "completed"
-                      ? `Background task completed: ${params.description}`
-                      : `Background task failed: ${params.description}`,
-                  text,
-                }),
-              },
-            ],
-          })
-          .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
+        yield* ops.prompt({
+          sessionID: ctx.sessionID,
+          noReply: true,
+          agent: currentParent.agent ?? ctx.agent,
+          variant,
+          parts: [
+            {
+              type: "text",
+              synthetic: true,
+              text: renderOutput({
+                sessionID: nextSession.id,
+                state,
+                summary:
+                  state === "completed"
+                    ? `Background task completed: ${params.description}`
+                    : `Background task failed: ${params.description}`,
+                text,
+              }),
+            },
+          ],
+        })
       })
 
       if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
@@ -243,16 +260,16 @@ export const TaskTool = Tool.define(
           type: id,
           title: params.description,
           metadata,
-          run: runTask(),
+          run: runTask().pipe(
+            Effect.tap((text) => inject("completed", text).pipe(Effect.ignore)),
+            Effect.catchCause((cause) =>
+              (Cause.hasInterruptsOnly(cause)
+                ? Effect.void
+                : inject("error", errorText(Cause.squash(cause))).pipe(Effect.ignore)
+              ).pipe(Effect.andThen(Effect.failCause(cause))),
+            ),
+          ),
         })
-        yield* background.wait({ id: info.id }).pipe(
-          Effect.flatMap((result) => {
-            if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
-            if (result.info?.status === "error") return inject("error", result.info.error ?? "")
-            return Effect.void
-          }),
-          Effect.forkIn(scope, { startImmediately: true }),
-        )
 
         return {
           title: params.description,
@@ -271,6 +288,130 @@ export const TaskTool = Tool.define(
 
       const runCancel = yield* EffectBridge.make()
       const cancel = ops.cancel(nextSession.id)
+      const messageID = MessageID.ascending()
+
+      // Forward child session tool events to ACP client.
+      // Lazy import to avoid circular dependency: task → acp/agent → acp/runtime → app-runtime → ToolRegistry → task
+      const { ACP } = yield* Effect.promise(() => import("@/acp/agent"))
+      const acpAgent = ACP.getAgentForSession(ctx.sessionID)
+      const unsubBus = yield* events.listen((evt) =>
+        Effect.sync(() => {
+          if (evt.type !== "message.part.updated") return
+          const data = evt.data as { sessionID: string; part: { sessionID: string; messageID: string; type: string } & Record<string, any> }
+          if (data.part.sessionID !== nextSession.id) return
+          if (data.part.messageID === messageID) return
+          if (data.part.type !== "tool") return
+          const part = data.part as any
+
+        // Update parent tool call metadata so the UI surfaces the child session id/model.
+        void Effect.runPromise(
+          ctx.metadata({
+            title: params.description,
+            metadata: {
+              sessionId: nextSession.id,
+              model,
+            },
+          }),
+        ).catch(() => {})
+
+        if (acpAgent && ctx.callID) {
+          const meta = {
+            opencode: {
+              toolName: "Task",
+              parentCallId: ctx.callID,
+              sessionId: nextSession.id,
+            },
+          }
+          if (part.state.status === "pending") {
+            void acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: part.callID,
+                title: part.tool,
+                kind: ACP.toToolKind(part.tool),
+                status: "pending",
+                locations: [],
+                rawInput: {},
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "running") {
+            void acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "in_progress",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                locations: ACP.toLocations(part.tool, part.state.input),
+                rawInput: part.state.input,
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "completed") {
+            void acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "completed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.state.title,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.output,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  output: part.state.output,
+                  metadata: part.state.metadata,
+                },
+                _meta: meta,
+              },
+            })
+          }
+          if (part.state.status === "error") {
+            void acpAgent.sendSessionUpdate({
+              sessionId: ctx.sessionID,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: part.callID,
+                status: "failed",
+                kind: ACP.toToolKind(part.tool),
+                title: part.tool,
+                rawInput: part.state.input,
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: part.state.error,
+                    },
+                  },
+                ],
+                rawOutput: {
+                  error: part.state.error,
+                },
+                _meta: meta,
+              },
+            })
+          }
+        }
+        }),
+      )
+      const runUnsubBus = () => {
+        Effect.runSync(unsubBus)
+      }
+      ctx.abort.addEventListener("abort", runUnsubBus)
 
       function onAbort() {
         runCancel.fork(cancel)
@@ -282,7 +423,7 @@ export const TaskTool = Tool.define(
         }),
         () =>
           Effect.gen(function* () {
-            const text = yield* runTask()
+            const text = yield* runTask(messageID)
             return {
               title: params.description,
               metadata,
@@ -296,6 +437,8 @@ export const TaskTool = Tool.define(
             Effect.ensuring(
               Effect.sync(() => {
                 ctx.abort.removeEventListener("abort", onAbort)
+                ctx.abort.removeEventListener("abort", runUnsubBus)
+                Effect.runSync(unsubBus)
               }),
             ),
           ),

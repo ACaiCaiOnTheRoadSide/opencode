@@ -978,16 +978,10 @@ describe("ACP service sessions", () => {
         directory: "/workspace",
       },
     ])
+    // Usage is delivered through sessionUpdate('usage_update') events now
+    // (see the usageUpdates assertion below), not the synchronous response.
     expect(result).toEqual({
       stopReason: "end_turn",
-      usage: {
-        inputTokens: 100,
-        outputTokens: 40,
-        thoughtTokens: 7,
-        cachedReadTokens: 11,
-        cachedWriteTokens: 13,
-        totalTokens: 171,
-      },
       userMessageId: "00000000-0000-4000-8000-000000000001",
       _meta: {},
     })
@@ -1078,7 +1072,9 @@ describe("ACP service sessions", () => {
         directory: "/workspace",
       },
     ])
-    expect(result.usage).toEqual({ inputTokens: 3, outputTokens: 4, totalTokens: 7 })
+    // Usage now flows through sessionUpdate('usage_update'); the prompt
+    // response no longer carries a `usage` field.
+    expect(result.usage).toBeUndefined()
   })
 
   it("compact slash command calls summarize path", async () => {

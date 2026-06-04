@@ -58,19 +58,29 @@ export const AcpCommand = effectCmd({
     const stream = ndJsonStream(input, output)
     const agent = ACP.init({ sdk })
 
+    let activeAgent: ReturnType<typeof agent.create> | undefined
     new AgentSideConnection((conn) => {
       ACPProfile.mark("cli.acp.connection.create")
-      return agent.create(conn)
+      activeAgent = agent.create(conn)
+      return activeAgent
     }, stream)
 
     log.info("setup connection")
     process.stdin.resume()
+    // Ensuring runs the cleanup whether stdin closes cleanly or errors,
+    // so the agents Set never leaks a stale entry.
     yield* Effect.promise(
       () =>
         new Promise<void>((resolve, reject) => {
           process.stdin.on("end", () => resolve())
           process.stdin.on("error", reject)
         }),
+    ).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (activeAgent) agent.remove(activeAgent)
+        }),
+      ),
     )
   }),
 })
