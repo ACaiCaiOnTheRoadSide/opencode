@@ -313,9 +313,9 @@ export const TaskTool = Tool.define(
 
       // Forward child session tool events to ACP client
       // Lazy import to avoid circular dependency: task → acp/agent → acp/runtime → app-runtime → ToolRegistry → task
-      const { ACP } = yield* Effect.promise(() => import("../acp/agent"))
+      const { ACP } = yield* Effect.promise(() => import("@/acp/agent"))
       const acpAgent = ACP.getAgentForSession(ctx.sessionID)
-      const unsubBus = Bus.subscribe(MessageV2.Event.PartUpdated, async (evt) => {
+      const unsubBus = yield* bus.subscribeCallback(MessageV2.Event.PartUpdated, async (evt) => {
         if (evt.properties.part.sessionID !== nextSession.id) return
         if (evt.properties.part.messageID === messageID) return
         if (evt.properties.part.type !== "tool") return
