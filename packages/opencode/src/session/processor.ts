@@ -1034,6 +1034,19 @@ export const layer = Layer.effect(
 
           if (ctx.needsCompaction) return "compact"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+          // The stream drained without a terminal error and without ever emitting
+          // a step-finish (e.g. the provider's final `message_delta` was rejected
+          // because an empty/malformed `usage` failed schema validation, so the
+          // finish reason it carried never reached us). Without this stamp the
+          // assistant message stays a "zombie" — neither `finish` nor `error` set —
+          // and MessageV2.latest() never advances its `finished` pointer past it.
+          // For a compaction turn that leaves the compaction task unconsumed, so it
+          // is replayed on every subsequent turn (endless re-summarization). Stamp a
+          // fallback finish so the turn is recorded as complete.
+          if (!ctx.assistantMessage.finish) {
+            ctx.assistantMessage.finish = "unknown"
+            yield* session.updateMessage(ctx.assistantMessage)
+          }
           return "continue"
         })
       })

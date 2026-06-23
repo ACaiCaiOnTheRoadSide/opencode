@@ -602,7 +602,12 @@ export function latest(msgs: WithParts[]) {
     const info = msg.info
     if (info.role === "user" && (!user || info.id > user.id)) user = info
     if (info.role === "assistant" && (!assistant || info.id > assistant.id)) assistant = info
-    if (info.role === "assistant" && info.finish && (!finished || info.id > finished.id)) finished = info
+    // An assistant turn that ended in error is terminal too — it is not retried
+    // at the loop level. Advance the boundary on `error` as well as `finish`, so a
+    // failed turn (e.g. a compaction whose stream threw before a step-finish) does
+    // not leave its compaction/subtask part looking unprocessed and replay forever.
+    if (info.role === "assistant" && (info.finish || info.error) && (!finished || info.id > finished.id))
+      finished = info
   }
   const tasks = msgs.flatMap((m) =>
     finished && m.info.id <= finished.id

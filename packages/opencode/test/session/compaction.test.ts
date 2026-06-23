@@ -882,6 +882,52 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
+    "stamps a fallback finish when the summary stream ends without a step-finish",
+    () => {
+      const stub = llm()
+      // Reproduce the dropped terminal frame: the model streams the whole summary,
+      // but the final event that would have carried the finish reason (in the wild,
+      // an Anthropic `message_delta` rejected because its `usage` was empty) never
+      // arrives — so NO stepFinish/finish event reaches the processor.
+      stub.push(
+        Stream.make(
+          LLMEvent.textStart({ id: "txt-0" }),
+          LLMEvent.textDelta({ id: "txt-0", text: "summary" }),
+          LLMEvent.textEnd({ id: "txt-0" }),
+        ),
+      )
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const msg = yield* createUserMessage(session.id, "hello")
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+
+        const result = yield* SessionCompaction.use.process({
+          parentID: msg.id,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
+
+        const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+          (m) => m.info.role === "assistant" && m.info.summary,
+        )
+
+        expect(result).toBe("continue")
+        expect(summary?.info.role).toBe("assistant")
+        if (summary?.info.role === "assistant") {
+          // Without the fallback this stays `undefined` — a "zombie" turn with
+          // neither finish nor error. MessageV2.latest() never advances its
+          // `finished` pointer past it, so the compaction task is replayed on
+          // every later turn forever. The fallback stamps a terminal finish.
+          expect(summary.info.finish).toBe("unknown")
+          expect(summary.info.error).toBeUndefined()
+        }
+      }).pipe(withCompaction({ llm: stub.layer }))
+    },
+  )
+
+  itCompaction.instance(
     "marks summary message as errored on compact result",
     Effect.gen(function* () {
       const ssn = yield* SessionNs.Service
