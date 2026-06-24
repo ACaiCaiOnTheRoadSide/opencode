@@ -94,6 +94,103 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   })
 }
 
+// [DEBUG / FAULT-INJECTION] Reproduce the compaction "bad-frame" lockout in a
+// controlled way. The FIRST-EVER compaction response (across the whole machine,
+// no env var needed) has its `message_delta` event's `usage` rewritten to `{}`.
+// That makes @ai-sdk/anthropic's message_delta schema (usage.output_tokens:
+// number, required) throw a TypeValidationError mid-stream — byte-for-byte the
+// upstream bad frame that originally stranded sessions in the compaction agent.
+//
+// The "fired once" state is persisted to a marker FILE, not a process variable,
+// on purpose: the real incident saw a bad frame on the first compaction ONLY,
+// then upstream was healthy. The repro recipe is "fail compaction → kill opencode
+// → reload → trigger compaction again", and a per-process flag would re-arm on
+// that restart, so the post-reload compaction would fail again and mask the real
+// restore/replay bug. The marker survives the restart, so reloads see healthy
+// compactions and you observe the genuine lockout. Delete the file (path logged)
+// to re-arm a fresh experiment.
+const BAD_COMPACT_FRAME_MARKER = "anchored context summarization assistant"
+const BAD_COMPACT_FRAME_FLAG_FILE = path.join(os.tmpdir(), "opencode-bad-compact-frame.flag")
+
+function badCompactFrameConsumed(): boolean {
+  try {
+    return fs.existsSync(BAD_COMPACT_FRAME_FLAG_FILE)
+  } catch {
+    return false
+  }
+}
+
+function consumeBadCompactFrame() {
+  try {
+    fs.writeFileSync(BAD_COMPACT_FRAME_FLAG_FILE, `injected at ${new Date().toISOString()}\n`)
+  } catch {}
+}
+
+// Rewrite the usage on the `message_delta` event (the final frame, after the
+// summary content) to `{}` — and ONLY that event. Targeting message_delta
+// specifically matters: corrupting the earlier `message_start` usage would fail
+// the stream before any content, a different bug. Returns the rewritten text, or
+// null if no complete message_delta event is in this chunk (leave it untouched).
+function tamperCompactionDelta(text: string): string | null {
+  const lines = text.split("\n")
+  let changed = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line.startsWith("data:") || !line.includes('"type":"message_delta"')) continue
+    const start = line.indexOf("{")
+    if (start === -1) continue
+    try {
+      const obj = JSON.parse(line.slice(start))
+      obj.usage = {}
+      lines[i] = line.slice(0, start) + JSON.stringify(obj)
+      changed = true
+    } catch {
+      // message_delta line not fully present in this chunk yet — leave it
+    }
+  }
+  return changed ? lines.join("\n") : null
+}
+
+function injectBadCompactFrame(res: Response): Response {
+  if (!res.body) return res
+  if (!res.headers.get("content-type")?.includes("text/event-stream")) return res
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  let rewritten = false
+  const body = new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      const part = await reader.read()
+      if (part.done) {
+        ctrl.close()
+        return
+      }
+      // Only re-encode the chunk that actually carries the message_delta event;
+      // every other chunk passes through byte-for-byte.
+      if (!rewritten) {
+        const tampered = tamperCompactionDelta(decoder.decode(part.value))
+        if (tampered !== null) {
+          rewritten = true
+          log.warn("[BAD-FRAME-INJECT] rewrote compaction message_delta usage -> {}")
+          ctrl.enqueue(encoder.encode(tampered))
+          return
+        }
+      }
+      ctrl.enqueue(part.value)
+    },
+    async cancel(reason) {
+      await reader.cancel(reason)
+    },
+  })
+
+  return new Response(body, {
+    headers: new Headers(res.headers),
+    status: res.status,
+    statusText: res.statusText,
+  })
+}
+
 function timeoutController(ms: number) {
   const ctl = new AbortController()
   const id = setTimeout(() => ctl.abort(new ProviderError.HeaderTimeoutError(ms)), ms)
@@ -1695,8 +1792,22 @@ export const layer = Layer.effect(
             timeout: false,
           }).finally(() => headerTimeoutCtl?.clear())
 
-          if (!chunkAbortCtl) return res
-          return wrapSSE(res, chunkTimeout, chunkAbortCtl)
+          // [DEBUG] Fire-once-ever bad-frame injection to reproduce the compaction lockout.
+          let stream = res
+          if (
+            !badCompactFrameConsumed() &&
+            typeof opts.body === "string" &&
+            opts.body.includes(BAD_COMPACT_FRAME_MARKER)
+          ) {
+            consumeBadCompactFrame()
+            log.warn(
+              `[BAD-FRAME-INJECT] tampering first-ever compaction response; delete ${BAD_COMPACT_FRAME_FLAG_FILE} to re-arm`,
+            )
+            stream = injectBadCompactFrame(res)
+          }
+
+          if (!chunkAbortCtl) return stream
+          return wrapSSE(stream, chunkTimeout, chunkAbortCtl)
         }
 
         const bundledLoader = BUNDLED_PROVIDERS[model.api.npm]
