@@ -310,7 +310,7 @@ export function make(input: {
 
   const loadSession = Effect.fn("ACP.loadSession")(function* (params: LoadSessionRequest) {
     const snapshot = yield* directorySnapshot(params.cwd)
-    yield* request(
+    const info = yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
     )
@@ -322,7 +322,8 @@ export function make(input: {
         ),
       "session",
     )
-    const restored = restoreFromMessages(messages.map((item) => item.info))
+    const validModes = new Set(snapshot.availableModes.map((mode) => mode.id))
+    const restored = restoreState(info, messages.map((item) => item.info), validModes)
     const model = restored.model ?? selectDefaultModel(snapshot)
     const state = yield* session.load({
       id: params.sessionId,
@@ -395,7 +396,7 @@ export function make(input: {
 
   const resumeSession = Effect.fn("ACP.resumeSession")(function* (params: ResumeSessionRequest) {
     const snapshot = yield* directorySnapshot(params.cwd)
-    yield* request(
+    const info = yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
     )
@@ -407,7 +408,8 @@ export function make(input: {
         ),
       "session",
     )
-    const restored = restoreFromMessages(messages.map((item) => item.info))
+    const validModes = new Set(snapshot.availableModes.map((mode) => mode.id))
+    const restored = restoreState(info, messages.map((item) => item.info), validModes)
     const model = restored.model ?? selectDefaultModel(snapshot)
     const state = yield* session.load({
       id: params.sessionId,
@@ -479,7 +481,8 @@ export function make(input: {
         input.sdk.session.messages({ directory: params.cwd, sessionID: forked.id, limit: 20 }, { throwOnError: true }),
       "session",
     )
-    const restored = restoreFromMessages(messages.map((item) => item.info))
+    const validModes = new Set(snapshot.availableModes.map((mode) => mode.id))
+    const restored = restoreState(forked, messages.map((item) => item.info), validModes)
     const model = restored.model ?? selectDefaultModel(snapshot)
     const state = yield* session.load({
       id: forked.id,
@@ -1179,9 +1182,46 @@ function stableStringify(value: unknown): string {
     .join(",")}}`
 }
 
-function restoreFromMessages(messages: readonly MessageInfo[]) {
+// Restore the session's agent/model. Prefer values derived from the message tail —
+// they reflect in-conversation agent switches (e.g. plan_exit writes a `build` message
+// directly via updateMessage without firing AgentSwitched, so the persisted
+// `session.agent` stays stale). Fall back to the persisted session record only when the
+// tail yields nothing (e.g. a compaction-only tail under `limit: 1`, since
+// restoreFromMessages skips compaction messages). Guard the internal compaction agent —
+// it must never become the session's user-facing mode.
+function restoreState(
+  session: { agent?: string; model?: { id: string; providerID: string; variant?: string } } | undefined,
+  messages: readonly MessageInfo[],
+  validModes: ReadonlySet<string>,
+) {
+  const restored = restoreFromMessages(messages, validModes)
+  // Only accept a persisted agent that is a real, user-selectable mode (never an
+  // internal/hidden agent like compaction/title/summary).
+  const persistedModeId = session?.agent && validModes.has(session.agent) ? session.agent : undefined
+  const persistedModel = session?.model
+    ? { providerID: session.model.providerID as ProviderV2.ID, modelID: session.model.id as ModelV2.ID }
+    : undefined
+  return {
+    model: restored.model ?? persistedModel,
+    // Keep variant paired with whichever model won, so we never apply one model's variant
+    // to a different model.
+    variant: restored.model ? restored.variant : session?.model?.variant,
+    modeId: restored.modeId ?? persistedModeId,
+  }
+}
+
+function restoreFromMessages(messages: readonly MessageInfo[], validModes: ReadonlySet<string>) {
+  // Only restore from messages tagged with a real, user-selectable mode. This skips
+  // opencode's internal/hidden agents (compaction, title, summary, …): a session reloaded
+  // right after one of those ran would otherwise latch its hidden agent and route every
+  // subsequent prompt through it — e.g. the latest message being a compaction summary.
   const user = messages.findLast(
-    (message) => message.role === "user" && message.model?.providerID && message.model.modelID,
+    (message) =>
+      message.role === "user" &&
+      !!message.agent &&
+      validModes.has(message.agent) &&
+      message.model?.providerID &&
+      message.model.modelID,
   )
   if (user?.model?.providerID && user.model.modelID) {
     return {
@@ -1191,7 +1231,10 @@ function restoreFromMessages(messages: readonly MessageInfo[]) {
     }
   }
 
-  const assistant = messages.findLast((message) => message.providerID && message.modelID)
+  const assistant = messages.findLast((message) => {
+    const mode = message.mode ?? message.agent
+    return !!mode && validModes.has(mode) && message.providerID && message.modelID
+  })
   if (assistant?.providerID && assistant.modelID) {
     return {
       model: { providerID: assistant.providerID as ProviderV2.ID, modelID: assistant.modelID as ModelV2.ID },

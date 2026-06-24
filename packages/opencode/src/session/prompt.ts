@@ -746,7 +746,9 @@ export const layer = Layer.effect(
         format: input.format,
       }
 
-      if (current?.agent !== info.agent) {
+      // Never record a session-level switch to the internal compaction agent — it
+      // must not become the persisted session agent (which session restore reads back).
+      if (info.agent !== "compaction" && current?.agent !== info.agent) {
         yield* events.publish(SessionEvent.AgentSwitched, {
           sessionID: input.sessionID,
           messageID: SessionMessage.ID.create(),
